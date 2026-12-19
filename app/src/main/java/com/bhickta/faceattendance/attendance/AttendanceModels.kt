@@ -19,6 +19,7 @@ data class FlashEvidence(
     val framesUsed: Int? = null,
     val escalated: Boolean? = null,
     val directionSource: String? = null,
+    val shadowDecision: String? = null,
 )
 
 fun flashFieldMap(evidence: FlashEvidence?): Map<String, Any> {
@@ -31,6 +32,7 @@ fun flashFieldMap(evidence: FlashEvidence?): Map<String, Any> {
     evidence.framesUsed?.let { result["frames_used"] = it }
     evidence.escalated?.let { result["escalated"] = it }
     evidence.directionSource?.let { result["direction_source"] = it }
+    evidence.shadowDecision?.let { result["shadow_decision"] = it }
     return result
 }
 

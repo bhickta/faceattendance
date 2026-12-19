@@ -40,6 +40,7 @@ data class AttendanceEventEntity(
     val framesUsed: Int? = null,
     val escalated: Boolean? = null,
     val directionSource: String? = null,
+    val shadowDecision: String? = null,
     val syncState: String = SyncState.PENDING.name,
     val syncAttempts: Int = 0,
     val lastSyncAttemptAtEpochMillis: Long? = null,

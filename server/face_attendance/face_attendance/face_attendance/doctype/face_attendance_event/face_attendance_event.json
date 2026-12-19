@@ -35,6 +35,7 @@
     {"fieldname": "frames_used", "label": "Frames Used", "fieldtype": "Int", "read_only": 1},
     {"fieldname": "escalated", "label": "Escalated", "fieldtype": "Check", "read_only": 1},
     {"fieldname": "direction_source", "label": "Direction Source", "fieldtype": "Data", "read_only": 1},
+    {"fieldname": "shadow_decision", "label": "Shadow Decision", "fieldtype": "Data", "read_only": 1},
     {"fieldname": "disposition", "label": "Disposition", "fieldtype": "Select", "options": "Accepted\nQuarantined\nRejected", "reqd": 1},
     {"fieldname": "disposition_reason", "label": "Disposition Reason", "fieldtype": "Small Text"},
     {"fieldname": "employee_checkin", "label": "Employee Checkin", "fieldtype": "Link", "options": "Employee Checkin", "read_only": 1}

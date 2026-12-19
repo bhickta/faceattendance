@@ -6,6 +6,7 @@ import uuid
 
 CAPTURE_MODES = {"LEGACY", "FLASH"}
 DIRECTION_SOURCES = {"GATE", "TOGGLE", "BUTTON"}
+SHADOW_DECISIONS = {"SAME", "DIFFERENT", "UNDECIDED", "ESCALATED"}
 FLASH_FIELD_NAMES = (
     "capture_mode",
     "capture_group_id",
@@ -14,6 +15,7 @@ FLASH_FIELD_NAMES = (
     "frames_used",
     "escalated",
     "direction_source",
+    "shadow_decision",
 )
 
 
@@ -67,6 +69,11 @@ def sanitize_flash_fields(event):
     escalated = event.get("escalated")
     if not isinstance(escalated, bool):
         escalated = None
+    shadow_decision = event.get("shadow_decision")
+    if isinstance(shadow_decision, str) and shadow_decision.strip().upper() in SHADOW_DECISIONS:
+        shadow_decision = shadow_decision.strip().upper()
+    else:
+        shadow_decision = None
     return {
         "capture_mode": capture_mode,
         "capture_group_id": _uuid(event.get("capture_group_id")),
@@ -75,4 +82,5 @@ def sanitize_flash_fields(event):
         "frames_used": _integer(event.get("frames_used"), 1, 20),
         "escalated": escalated,
         "direction_source": direction_source,
+        "shadow_decision": shadow_decision,
     }

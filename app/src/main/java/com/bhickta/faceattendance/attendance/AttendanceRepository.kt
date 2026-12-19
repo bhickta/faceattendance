@@ -64,6 +64,7 @@ class AttendanceRepository(
                 framesUsed = evidence.flashEvidence?.framesUsed,
                 escalated = evidence.flashEvidence?.escalated,
                 directionSource = evidence.flashEvidence?.directionSource,
+                shadowDecision = evidence.flashEvidence?.shadowDecision,
             )
         }
     }

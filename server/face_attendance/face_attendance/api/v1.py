@@ -1043,6 +1043,7 @@ def submit_events():
         "frames_used",
         "escalated",
         "direction_source",
+        "shadow_decision",
         "disposition",
         "disposition_reason",
         "creation",
@@ -1122,6 +1123,7 @@ def submit_events():
                 flash["frames_used"],
                 1 if flash["escalated"] else 0,
                 flash["direction_source"],
+                flash["shadow_decision"],
                 disposition,
                 disposition_reason,
                 now,
@@ -1527,6 +1529,7 @@ def _ingest_event(device, event):
         "frames_used": flash["frames_used"],
         "escalated": 1 if flash["escalated"] else 0,
         "direction_source": flash["direction_source"],
+        "shadow_decision": flash["shadow_decision"],
         "disposition": disposition,
         "disposition_reason": reason,
     }).insert(ignore_permissions=True)

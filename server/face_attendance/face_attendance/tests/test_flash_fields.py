@@ -24,6 +24,7 @@ def test_valid_flash_fields_are_kept():
             "frames_used": 4,
             "escalated": True,
             "direction_source": "toggle",
+            "shadow_decision": "same",
         }
     )
     assert result == {
@@ -34,6 +35,7 @@ def test_valid_flash_fields_are_kept():
         "frames_used": 4,
         "escalated": True,
         "direction_source": "TOGGLE",
+        "shadow_decision": "SAME",
     }
 
 
