@@ -9,7 +9,8 @@
     {"fieldname": "enabled", "label": "Enabled", "fieldtype": "Check", "default": "1"},
     {"fieldname": "endpoint_url", "label": "HTTPS Endpoint", "fieldtype": "Data", "reqd": 1},
     {"fieldname": "signing_secret", "label": "Signing Secret", "fieldtype": "Password", "reqd": 1},
-    {"fieldname": "max_attempts", "label": "Max Attempts", "fieldtype": "Int", "default": "20", "reqd": 1}
+    {"fieldname": "max_attempts", "label": "Max Attempts", "fieldtype": "Int", "default": "20", "reqd": 1},
+    {"fieldname": "batch_size", "label": "Batch Size", "fieldtype": "Int", "default": "1", "reqd": 1, "description": "Events per HTTP request (1 keeps the single-event payload; maximum 100)."}
   ],
   "permissions": [
     {"role": "System Manager", "create": 1, "read": 1, "write": 1, "delete": 1, "report": 1}

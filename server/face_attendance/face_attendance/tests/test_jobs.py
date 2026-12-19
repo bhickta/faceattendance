@@ -72,6 +72,40 @@ def test_build_batch_payload_keeps_single_event_bytes():
     assert [item["event_id"] for item in batch["events"]] == ["e1", "e2"]
 
 
+def test_golden_single_event_webhook_bytes_match_legacy_payload():
+    row = {
+        "event_id": "c3707a83-1901-4a67-bf89-cc335dd79f9b",
+        "person_id": "EMP-1",
+        "employee_id": "EMP001",
+        "device_id": "KIOSK-1",
+        "branch_id": "BR-1",
+        "gate_id": "GATE-1",
+        "event_type": "IN",
+        "captured_at": "2026-12-19T08:57:21+05:30",
+        "received_at": "2026-12-19 08:57:25",
+        "timestamp_confidence": "TRUSTED",
+    }
+    legacy = json.dumps(
+        {
+            "schema_version": 1,
+            "event_id": row["event_id"],
+            "person_id": row["person_id"],
+            "employee_id": row["employee_id"],
+            "device_id": row["device_id"],
+            "branch_id": row["branch_id"],
+            "gate_id": row["gate_id"],
+            "event_type": row["event_type"],
+            "captured_at": row["captured_at"],
+            "received_at": row["received_at"],
+            "timestamp_confidence": row["timestamp_confidence"],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    assert jobs.build_batch_payload([row], 1) == legacy
+    assert len(jobs.idempotency_key_for_batch([row])) == 64
+
+
 def test_claim_chunks_and_purge_planner():
     assert jobs.claim_chunks(["a", "b", "c", "d", "e"], 2) == [["a", "b"], ["c", "d"], ["e"]]
     assert jobs.claim_chunks([], 5) == []
