@@ -49,3 +49,27 @@ def test_all_branches_toggled():
 
 def test_person_id_changed():
     assert plan_roster_bump(state(), state(person_id="P2")) == ["A"]
+
+
+def test_backfill_plan_is_idempotent_and_preserves_visibility():
+    import importlib.util
+    from pathlib import Path
+
+    patch_path = (
+        Path(__file__).resolve().parents[1] / "patches" / "v0_2" / "backfill_roster_versions.py"
+    )
+    spec = importlib.util.spec_from_file_location("backfill_roster_versions", patch_path)
+    patch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(patch)
+    rows = [
+        {"name": "T1", "all_branches": 0, "has_branches": 0},
+        {"name": "T2", "all_branches": 0, "has_branches": 1},
+        {"name": "T3", "all_branches": 1, "has_branches": 0},
+    ]
+    plan = patch.plan_backfill(rows, ["A", "B"], marker_present=False)
+    assert plan["flip"] == ["T1"]
+    assert plan["versions"] == ["A", "B", "__global__"]
+    assert plan["owner_review"] is False
+    rerun = patch.plan_backfill(rows, ["A", "B"], marker_present=True)
+    assert rerun["flip"] == []
+    assert rerun["already_migrated"] is True

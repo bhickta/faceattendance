@@ -33,4 +33,10 @@ doc_events = {
         "before_cancel": "face_attendance.immutability.reject_mutation",
         "on_trash": "face_attendance.immutability.reject_mutation",
     },
+    "Employee": {
+        "on_update": (
+            "face_attendance.face_attendance.doctype.biometric_template."
+            "biometric_template.on_employee_update"
+        ),
+    },
 }
