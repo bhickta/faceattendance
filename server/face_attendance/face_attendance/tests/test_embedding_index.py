@@ -101,3 +101,25 @@ def test_threshold_band_logic():
     assert embedding_index.classify_similarity(0.72, 0.72, 0.60) == "block"
     assert embedding_index.classify_similarity(0.65, 0.72, 0.60) == "review"
     assert embedding_index.classify_similarity(0.59, 0.72, 0.60) == "clear"
+
+
+def test_settings_threshold_validation_and_defaults():
+    settings_path = (
+        Path(__file__).resolve().parents[1]
+        / "face_attendance"
+        / "doctype"
+        / "face_attendance_settings"
+        / "face_attendance_settings.py"
+    )
+    spec = importlib.util.spec_from_file_location("face_attendance_settings", settings_path)
+    settings = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(settings)
+    assert settings.validate_duplicate_thresholds(0.72, 0.60) == (0.72, 0.60)
+    assert settings.validate_duplicate_thresholds(None, None) == (0.72, 0.60)
+    for bad in [(0.5, 0.6), (0.72, 0.72), (1.2, 0.6), (0.72, 0.0)]:
+        try:
+            settings.validate_duplicate_thresholds(*bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {bad}")
