@@ -54,6 +54,15 @@ online once to renew.
 - **Missing Checkout** — employees with a check in but no check out that day.
 - **Device Health** — freshness, activation and health per device.
 
+## Duplicate check and enrollment
+
+Enrollment compares probes against a per-worker float32 matrix rebuilt when the roster version
+changes; it checks `Face Attendance Settings.duplicate_similarity_threshold` (default 0.72) and
+records a score in `[duplicate_review_floor, threshold)` (default 0.60 to 0.72) as a
+`possible_duplicate` warning for HR review instead of blocking. Enrollment checks and inserts hold
+the named lock `face_attendance_enroll` (30 s); if the lock is unavailable the request fails with a
+retry message and writes nothing. Memory is about 1 KB per enabled template per worker.
+
 ## Retention
 
 `Face Attendance Settings.event_retention_days` (default 90) drives an hourly, time-boxed (50 s)
