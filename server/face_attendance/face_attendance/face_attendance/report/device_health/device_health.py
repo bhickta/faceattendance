@@ -30,25 +30,18 @@ def execute(filters=None):
         },
     ]
     now = now_datetime()
-    rows = frappe.get_all(
-        "Attendance Device",
-        fields=[
-            "name",
-            "branch_id",
-            "gate_id",
-            "direction_mode",
-            "enabled",
-            "public_key",
-            "last_sync_at",
-            "last_received_sequence",
-        ],
-        order_by="name asc",
-        limit_page_length=0,
+    rows = frappe.db.sql(
+        """select name, branch_id, gate_id, direction_mode, enabled,
+                  (public_key is not null) as activated,
+                  last_sync_at, last_received_sequence
+           from `tabAttendance Device`
+           order by name asc""",
+        as_dict=True,
     )
     for row in rows:
         age = None if not row.last_sync_at else int((now - row.last_sync_at).total_seconds() // 60)
         row["age_minutes"] = age
-        row["activated"] = bool(row.pop("public_key"))
+        row["activated"] = bool(row.get("activated"))
         row["healthy"] = bool(
             row.enabled and age is not None and age <= HEALTHY_DEVICE_AGE_MINUTES
         )

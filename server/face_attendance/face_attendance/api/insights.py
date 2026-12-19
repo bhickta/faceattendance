@@ -53,10 +53,41 @@ def _managed_attendance():
     return authority != "External Authority"
 
 
+def _health_cache_key():
+    site = getattr(getattr(frappe, "local", None), "site", None) or "default"
+    return f"face_attendance:health:{site}"
+
+
+def _health_cache_get(key):
+    cache = getattr(frappe, "cache", None)
+    if cache is None:
+        return None
+    try:
+        getter = getattr(cache, "get_value", None) or cache().get_value
+        return getter(key)
+    except Exception:
+        return None
+
+
+def _health_cache_set(key, value, ttl=30):
+    cache = getattr(frappe, "cache", None)
+    if cache is None:
+        return
+    try:
+        setter = getattr(cache, "set_value", None) or cache().set_value
+        setter(key, value, expires_in_sec=ttl)
+    except Exception:
+        pass
+
+
 @frappe.whitelist()
 def health():
-    """Compact service health snapshot for dashboards and monitoring."""
+    """Compact service health snapshot for dashboards and monitoring (cached 30 s)."""
     frappe.only_for(MANAGED_ROLES)
+    cache_key = _health_cache_key()
+    cached = _health_cache_get(cache_key)
+    if cached:
+        return cached
     devices = frappe.get_all(
         "Attendance Device",
         filters={"enabled": 1},
@@ -79,7 +110,7 @@ def health():
     }
     jobs_status = job_helpers.backlog_status(backlog, thresholds)
     status = "degraded" if stale or jobs_status == "degraded" else "ok"
-    return {
+    response = {
         "status": status,
         "server_time": str(now),
         "timezone": get_system_timezone(),
@@ -104,6 +135,8 @@ def health():
         ),
         **backlog,
     }
+    _health_cache_set(cache_key, response, 30)
+    return response
 
 
 def _age_seconds(oldest, now):
@@ -147,31 +180,39 @@ def _job_backlog_metrics(now, events_last_day):
 
 
 @frappe.whitelist()
-def device_status():
-    """Fleet view: every device with its freshness and last known sequence."""
+def device_status(page=1, page_size=1000, branch=None, healthy=None):
+    """Fleet view with a boolean key flag, filters and pagination."""
     frappe.only_for(MANAGED_ROLES)
     now = now_datetime()
-    rows = frappe.get_all(
-        "Attendance Device",
-        fields=[
-            "name",
-            "device_id",
-            "enabled",
-            "branch_id",
-            "gate_id",
-            "direction_mode",
-            "assignment_version",
-            "last_sync_at",
-            "last_received_sequence",
-            "app_version",
-            "public_key",
-        ],
-        order_by="name asc",
+    size, offset = _page(page, page_size)
+    healthy_cutoff = add_days(now, -HEALTHY_DEVICE_AGE_MINUTES / 1440.0)
+    conditions = ["1 = 1"]
+    params = {"limit": size, "offset": offset, "healthy_cutoff": healthy_cutoff}
+    if branch:
+        conditions.append("branch_id = %(branch)s")
+        params["branch"] = branch
+    if healthy not in (None, ""):
+        wants_healthy = str(healthy).lower() in {"1", "true", "yes"}
+        healthy_condition = (
+            "(enabled = 1 and last_sync_at is not null and last_sync_at >= %(healthy_cutoff)s)"
+        )
+        conditions.append(healthy_condition if wants_healthy else f"not {healthy_condition}")
+    where = " and ".join(conditions)
+    rows = frappe.db.sql(
+        f"""select name, device_id, enabled, branch_id, gate_id, direction_mode,
+                   assignment_version, last_sync_at, last_received_sequence, app_version,
+                   (public_key is not null) as activated
+            from `tabAttendance Device`
+            where {where}
+            order by name asc
+            limit %(limit)s offset %(offset)s""",
+        params,
+        as_dict=True,
     )
     for row in rows:
         age = None if not row.last_sync_at else int((now - row.last_sync_at).total_seconds() // 60)
         row["age_minutes"] = age
-        row["activated"] = bool(row.pop("public_key"))
+        row["activated"] = bool(row.get("activated"))
         row["healthy"] = bool(
             row.enabled and age is not None and age <= HEALTHY_DEVICE_AGE_MINUTES
         )
@@ -180,29 +221,43 @@ def device_status():
 
 @frappe.whitelist()
 def roster_status():
-    """How many employees are fully enrolled, and who is missing a template."""
+    """How many employees are fully enrolled, and who is missing a template (O(100) Python)."""
     frappe.only_for(MANAGED_ROLES)
-    employees = frappe.get_all(
-        "Employee",
-        filters={"status": "Active", "biometric_person_id": ["is", "set"]},
-        fields=["name", "employee_name", "biometric_person_id"],
-        order_by="employee_name asc",
-        limit_page_length=0,
+    employee_filter = (
+        "e.status = 'Active' and coalesce(e.biometric_person_id, '') != ''"
     )
-    template_names = set(
-        frappe.get_all(
-            "Biometric Template",
-            filters={"enabled": 1},
-            pluck="employee",
-            limit_page_length=0,
-        )
+    enrolled = frappe.db.sql(
+        f"""select count(*) from `tabEmployee` e
+            where {employee_filter}
+              and exists (
+                  select 1 from `tabBiometric Template` bt
+                  where bt.employee = e.name and bt.enabled = 1
+              )"""
+    )[0][0]
+    missing = frappe.db.sql(
+        f"""select count(*) from `tabEmployee` e
+            where {employee_filter}
+              and not exists (
+                  select 1 from `tabBiometric Template` bt
+                  where bt.employee = e.name and bt.enabled = 1
+              )"""
+    )[0][0]
+    missing_employees = frappe.db.sql(
+        f"""select e.name, e.employee_name, e.biometric_person_id
+            from `tabEmployee` e
+            where {employee_filter}
+              and not exists (
+                  select 1 from `tabBiometric Template` bt
+                  where bt.employee = e.name and bt.enabled = 1
+              )
+            order by e.employee_name asc
+            limit 100""",
+        as_dict=True,
     )
-    enrolled = [row for row in employees if row.name in template_names]
-    missing = [row for row in employees if row.name not in template_names]
     return {
-        "enrolled": len(enrolled),
-        "missing": len(missing),
-        "missing_employees": missing[:100],
+        "enrolled": int(enrolled),
+        "missing": int(missing),
+        "missing_employees": missing_employees,
         "branches": frappe.get_all(
             "Branch",
             fields=["name"],
