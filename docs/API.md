@@ -29,7 +29,8 @@ Optional additive flash/batch evidence keys in each event (all nullable, absent 
 `schema_version` stays 1): `capture_mode` (`LEGACY` | `FLASH`), `capture_group_id` (UUID),
 `group_size` (1-8), `track_age_ms` (0-60000), `frames_used` (1-20), `escalated` (bool) and
 `direction_source` (`GATE` | `TOGGLE` | `BUTTON`). Invalid values are stored empty and the event is
-still accepted; the payload hash still covers the exact submitted body.
+still accepted; the payload hash still covers the exact submitted body. They are shown in the **Flash
+Quality** report as counts, escalation rate, median track age and group-size mismatch checks.
 
 `submit_events` returns `results[]` with `accepted`, `quarantined`, `duplicate` or `rejected` status.
 `accepted` means the event row is durably stored; the `Employee Checkin` projection and webhook
