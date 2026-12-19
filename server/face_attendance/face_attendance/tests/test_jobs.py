@@ -106,6 +106,14 @@ def test_golden_single_event_webhook_bytes_match_legacy_payload():
     assert len(jobs.idempotency_key_for_batch([row])) == 64
 
 
+def test_purge_backlog_threshold_is_three_days_of_volume():
+    assert jobs.purge_backlog_threshold(100) == 300
+    assert jobs.purge_backlog_threshold(None) == 0
+    assert jobs.backlog_status(
+        {"purge_backlog_rows": 301}, {"purge_backlog_rows": jobs.purge_backlog_threshold(100)}
+    ) == "degraded"
+
+
 def test_claim_chunks_and_purge_planner():
     assert jobs.claim_chunks(["a", "b", "c", "d", "e"], 2) == [["a", "b"], ["c", "d"], ["e"]]
     assert jobs.claim_chunks([], 5) == []

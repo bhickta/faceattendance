@@ -41,6 +41,10 @@ def backlog_status(counts, thresholds=None):
     return "ok"
 
 
+def purge_backlog_threshold(events_last_day):
+    return int(events_last_day or 0) * 3
+
+
 def build_batch_payload(rows, schema_version=1):
     """Canonical JSON bytes; one row keeps today's single-event payload bytes."""
     if len(rows) == 1:

@@ -9,6 +9,8 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, cint, get_system_timezone, getdate, now_datetime
 
+from face_attendance import jobs as job_helpers
+
 DEFAULT_PAGE_SIZE = 100
 MAXIMUM_PAGE_SIZE = 1000
 HEALTHY_DEVICE_AGE_MINUTES = 60
@@ -54,8 +56,14 @@ def health():
         "Face Attendance Event",
         {"creation": [">=", add_days(now, -1)]},
     )
+    backlog = _job_backlog_metrics(now, events_last_day)
+    thresholds = {
+        "purge_backlog_rows": job_helpers.purge_backlog_threshold(events_last_day),
+    }
+    jobs_status = job_helpers.backlog_status(backlog, thresholds)
+    status = "degraded" if stale or jobs_status == "degraded" else "ok"
     return {
-        "status": "ok" if not stale else "degraded",
+        "status": status,
         "server_time": str(now),
         "timezone": get_system_timezone(),
         "scheduler_enabled": bool(cint(frappe.db.get_single_value("System Settings", "enable_scheduler"))),
@@ -77,6 +85,47 @@ def health():
             "Face Attendance Event",
             {"disposition": "Accepted", "employee_checkin": ["is", "not set"]},
         ),
+        **backlog,
+    }
+
+
+def _age_seconds(oldest, now):
+    if not oldest:
+        return 0
+    return max(0, int((now - oldest).total_seconds()))
+
+
+def _job_backlog_metrics(now, events_last_day):
+    delivery_backlog = frappe.db.count(
+        "Attendance Delivery",
+        {"status": ["in", ["Pending", "Retry", "Processing"]]},
+    )
+    oldest_delivery = frappe.db.sql(
+        """select min(creation) from `tabAttendance Delivery`
+           where status in ('Pending', 'Retry', 'Processing')"""
+    )[0][0]
+    oldest_checkin = frappe.db.sql(
+        """select min(creation) from `tabFace Attendance Event`
+           where disposition = 'Accepted' and employee_checkin is null"""
+    )[0][0]
+    retention_days = int(cint(frappe.db.get_single_value("Face Attendance Settings", "event_retention_days")))
+    purge_backlog_rows = 0
+    if retention_days > 0:
+        cutoff = add_days(now, -retention_days)
+        purge_backlog_rows = frappe.db.sql(
+            """select count(*) from `tabFace Attendance Event` e
+               where e.creation < %s
+                 and not exists (
+                     select 1 from `tabAttendance Delivery` d
+                     where d.event = e.name and d.status in ('Pending', 'Retry', 'Processing')
+                 )""",
+            (cutoff,),
+        )[0][0]
+    return {
+        "delivery_backlog": delivery_backlog,
+        "oldest_pending_delivery_age_seconds": _age_seconds(oldest_delivery, now),
+        "events_awaiting_checkin_age_seconds": _age_seconds(oldest_checkin, now),
+        "purge_backlog_rows": purge_backlog_rows,
     }
 
 
