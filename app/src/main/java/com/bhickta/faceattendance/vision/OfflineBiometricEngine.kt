@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.PointF
 import android.graphics.Rect
+import com.bhickta.faceattendance.attendance.BiometricTimingStats
 import com.bhickta.faceattendance.attendance.RecognitionEvidence
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
@@ -63,6 +64,15 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
         get() = rosterStore.get()?.matrix?.size ?: 0
 
     override suspend fun identify(bitmap: Bitmap): BiometricResult {
+        val started = System.nanoTime()
+        try {
+            return identifyInternal(bitmap)
+        } finally {
+            BiometricTimingStats.recordIdentify(System.nanoTime() - started)
+        }
+    }
+
+    private suspend fun identifyInternal(bitmap: Bitmap): BiometricResult {
         val roster = rosterStore.get()
             ?: return BiometricResult.Unavailable("Biometric roster has not synchronized")
         if (roster.matrix.size == 0) {
@@ -73,6 +83,7 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
             CaptureResult.LivenessFailed -> BiometricResult.LivenessFailed
             is CaptureResult.Unavailable -> BiometricResult.Unavailable(capture.reason)
             is CaptureResult.Success -> {
+                val matchStarted = System.nanoTime()
                 val match = try {
                     CosineMatcher.best(
                         probe = capture.embedding,
@@ -82,6 +93,8 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
                     )
                 } catch (_: IllegalArgumentException) {
                     return BiometricResult.Unavailable("Biometric probe is invalid")
+                } finally {
+                    BiometricTimingStats.recordMatch(System.nanoTime() - matchStarted)
                 } ?: return BiometricResult.NoMatch
                 BiometricResult.Match(
                     evidence = RecognitionEvidence(

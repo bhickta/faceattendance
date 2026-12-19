@@ -26,3 +26,71 @@ data class DeviceAssignment(
     val gateId: String,
     val assignmentVersion: String,
 )
+
+data class TimingSnapshot(
+    val matchMsP50: Double,
+    val matchMsP95: Double,
+    val identifyMsP95: Double,
+)
+
+/** Bounded ring buffer of identify and match timings in nanoseconds. */
+object BiometricTimingStats {
+    private const val CAPACITY = 200
+    private val identifySamples = LongArray(CAPACITY)
+    private val matchSamples = LongArray(CAPACITY)
+    private var identifyCount = 0
+    private var identifyNext = 0
+    private var matchCount = 0
+    private var matchNext = 0
+
+    @Synchronized
+    fun recordIdentify(nanos: Long) {
+        if (nanos < 0) return
+        identifySamples[identifyNext] = nanos
+        identifyNext = (identifyNext + 1) % CAPACITY
+        identifyCount = minOf(identifyCount + 1, CAPACITY)
+    }
+
+    @Synchronized
+    fun recordMatch(nanos: Long) {
+        if (nanos < 0) return
+        matchSamples[matchNext] = nanos
+        matchNext = (matchNext + 1) % CAPACITY
+        matchCount = minOf(matchCount + 1, CAPACITY)
+    }
+
+    @Synchronized
+    fun snapshot(): TimingSnapshot = TimingSnapshot(
+        matchMsP50 = roundMillis(percentileNanos(matchSamples, matchCount, 50.0)),
+        matchMsP95 = roundMillis(percentileNanos(matchSamples, matchCount, 95.0)),
+        identifyMsP95 = roundMillis(percentileNanos(identifySamples, identifyCount, 95.0)),
+    )
+
+    @Synchronized
+    fun reset() {
+        identifyCount = 0
+        identifyNext = 0
+        matchCount = 0
+        matchNext = 0
+    }
+
+    fun percentileNanos(samples: LongArray, count: Int, percentile: Double): Double {
+        if (count <= 0) return 0.0
+        val sorted = samples.copyOf(count).also { it.sort() }
+        return percentileSorted(sorted.map(Long::toDouble), percentile)
+    }
+
+    fun percentileSorted(sorted: List<Double>, percentile: Double): Double {
+        if (sorted.isEmpty()) return 0.0
+        if (sorted.size == 1) return sorted[0]
+        val rank = (percentile / 100.0) * (sorted.size - 1)
+        val lower = kotlin.math.floor(rank).toInt()
+        val upper = kotlin.math.ceil(rank).toInt()
+        if (lower == upper) return sorted[lower]
+        val weight = rank - lower
+        return sorted[lower] * (1 - weight) + sorted[upper] * weight
+    }
+
+    private fun roundMillis(nanos: Double): Double =
+        kotlin.math.round((nanos / 1_000_000.0) * 100.0) / 100.0
+}

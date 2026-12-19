@@ -1,6 +1,7 @@
 package com.bhickta.faceattendance.sync
 
 import com.bhickta.faceattendance.BuildConfig
+import com.bhickta.faceattendance.attendance.BiometricTimingStats
 import com.bhickta.faceattendance.device.DeviceConfiguration
 import com.bhickta.faceattendance.device.DeviceKeyManager
 import com.bhickta.faceattendance.storage.AttendanceEventEntity
@@ -70,10 +71,14 @@ class AttendanceApiClient(
     }
 
     fun syncState(): ServerState {
+        val timing = BiometricTimingStats.snapshot()
         val body = JSONObject().apply {
             put("schema_version", 1)
             put("device_id", configuration.deviceId)
             put("app_version", BuildConfig.VERSION_NAME)
+            put("match_ms_p50", timing.matchMsP50)
+            put("match_ms_p95", timing.matchMsP95)
+            put("identify_ms_p95", timing.identifyMsP95)
         }.toString().toByteArray(Charsets.UTF_8)
         return parseServerState(post("sync_state", body))
     }
