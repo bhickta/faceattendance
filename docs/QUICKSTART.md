@@ -53,6 +53,14 @@ processed in memory and are never stored.
 The device sends only the normalized 256-float template. Raw enrollment photographs are not saved or
 uploaded. Tokens expire after 15 minutes and can be used once.
 
+### Optional: flash and batch lane
+
+Flash mode is off by default. After the non-inferiority report passes, enable the global setting and
+set the test device `Flash Mode` to `Shadow` or `On`. On a `SELECT` gate, set the large IN/OUT toggle
+before the shift; on fixed gates the direction comes from the device. Anyone the fast path is not sure
+about sees "Look at the camera", then the normal Check in/Check out buttons and blink flow at 6 s.
+Turn the global setting off to return every device to the legacy flow; see `docs/ADMIN.md` for details.
+
 ## 4. Attendance
 
 The employee positions one face in view, selects **Check in** or **Check out**, looks straight and
