@@ -10,14 +10,17 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import frappe
+import numpy as np
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from frappe import _
 from frappe.utils import add_to_date, get_system_timezone, now_datetime, today
 
+from face_attendance import embedding_cache as embedding_cache_helpers
 from face_attendance import ingest as ingest_helpers
 from face_attendance import roster as roster_helpers
+from face_attendance.embedding_index import EmbeddingIndex
 
 MAX_BATCH_SIZE = 100
 MAXIMUM_ENROLLMENT_PHOTOS = 10
@@ -155,6 +158,17 @@ def _profile_picture_images(employee_doc):
     return [frappe.get_doc("File", file_name).get_content()]
 
 
+def _duplicate_settings():
+    threshold = frappe.db.get_single_value(
+        "Face Attendance Settings", "duplicate_similarity_threshold"
+    )
+    floor = frappe.db.get_single_value("Face Attendance Settings", "duplicate_review_floor")
+    return (
+        float(threshold) if threshold is not None else DUPLICATE_SIMILARITY_THRESHOLD,
+        float(floor) if floor is not None else 0.60,
+    )
+
+
 def _register_face(employee_doc, images, branches):
     vision = _load_vision()
     if not employee_doc.biometric_person_id:
@@ -165,64 +179,75 @@ def _register_face(employee_doc, images, branches):
         frappe.throw(_("Provide at most {0} photographs").format(MAXIMUM_ENROLLMENT_PHOTOS))
 
     result = vision.build_template(images)
-    embedding = vision.decode_embedding(result["embedding"])
-
-    for candidate in frappe.get_all(
-        "Biometric Template",
-        filters={
-            "enabled": 1,
-            "model_version": vision.MODEL_VERSION,
-            "employee": ["!=", employee_doc.name],
-        },
-        fields=["employee", "embedding"],
-        limit_page_length=100000,
-    ):
-        try:
-            existing_values = vision.decode_embedding(candidate.embedding)
-        except (TypeError, ValueError):
-            continue
-        if vision.cosine_similarity(embedding, existing_values) >= DUPLICATE_SIMILARITY_THRESHOLD:
-            frappe.throw(
-                _("Face appears to be enrolled already for employee {0}").format(candidate.employee)
-            )
-
+    probe = np.asarray(vision.decode_embedding(result["embedding"]), dtype=np.float32)
+    threshold, review_floor = _duplicate_settings()
     allowed = [branch for branch in (_ensure_branch(name) for name in branches) if branch]
 
-    existing = frappe.db.get_value(
-        "Biometric Template",
-        {"employee": employee_doc.name, "model_version": vision.MODEL_VERSION},
-        "name",
-    )
-    template = frappe.get_doc("Biometric Template", existing) if existing else frappe.new_doc(
-        "Biometric Template"
-    )
-    template.employee = employee_doc.name
-    template.enabled = 1
-    template.branch_id = ""
-    template.model_version = vision.MODEL_VERSION
-    template.template_version = result["template_version"]
-    template.embedding = result["embedding"]
-    template.consent_recorded_at = now_datetime()
-    template.all_branches = 0
-    template.set("allowed_branches", [])
-    for branch in allowed:
-        template.append("allowed_branches", {"branch": branch})
-    template.save(ignore_permissions=True)
+    possible_duplicate = None
+    with embedding_cache_helpers.enrollment_lock() as acquired:
+        if not acquired:
+            frappe.throw(_("Enrollment is busy. Please try again in a moment."))
+        index = embedding_cache_helpers.get_index(vision.MODEL_VERSION)
+        decision = embedding_cache_helpers.decide_duplicate(
+            index,
+            probe,
+            threshold,
+            review_floor,
+            exclude_id=employee_doc.name,
+        )
+        if decision["status"] == "block":
+            frappe.throw(
+                _("Face appears to be enrolled already for employee {0} (similarity {1})").format(
+                    decision["closest_employee"], decision["score"]
+                )
+            )
+        if decision["status"] == "review":
+            possible_duplicate = decision
+            frappe.logger("face_attendance").warning(
+                "Possible duplicate enrollment for %s: closest %s score %.3f",
+                employee_doc.name,
+                decision["closest_employee"],
+                decision["score"],
+            )
 
-    device_filters = {"enabled": 1}
+        existing = frappe.db.get_value(
+            "Biometric Template",
+            {"employee": employee_doc.name, "model_version": vision.MODEL_VERSION},
+            "name",
+        )
+        template = frappe.get_doc("Biometric Template", existing) if existing else frappe.new_doc(
+            "Biometric Template"
+        )
+        template.employee = employee_doc.name
+        template.enabled = 1
+        template.branch_id = ""
+        template.model_version = vision.MODEL_VERSION
+        template.template_version = result["template_version"]
+        template.embedding = result["embedding"]
+        template.consent_recorded_at = now_datetime()
+        template.all_branches = 0
+        template.set("allowed_branches", [])
+        for branch in allowed:
+            template.append("allowed_branches", {"branch": branch})
+        template.save(ignore_permissions=True)
+
+    device_count = 0
     if allowed:
-        device_filters["branch_id"] = ["in", allowed]
-    else:
-        device_filters["name"] = ["in", []]
-    return {
+        device_count = frappe.db.count(
+            "Attendance Device", {"enabled": 1, "branch_id": ["in", allowed]}
+        )
+    response = {
         "employee": employee_doc.name,
         "employee_name": employee_doc.employee_name,
         "model_version": vision.MODEL_VERSION,
         "template_version": result["template_version"],
         "samples": result["samples"],
         "branches": allowed,
-        "device_count": frappe.db.count("Attendance Device", device_filters),
+        "device_count": device_count,
     }
+    if possible_duplicate:
+        response["possible_duplicate"] = possible_duplicate
+    return response
 
 
 @frappe.whitelist(methods=["POST"])
@@ -628,68 +653,71 @@ def submit_self_registration():
     captured_at = (
         _captured_at(payload["captured_at"]) if payload.get("captured_at") else now_datetime()
     )
+    probe = np.asarray(values, dtype=np.float32)
+    threshold, review_floor = _duplicate_settings()
 
-    for candidate in frappe.get_all(
-        "Biometric Template",
-        filters={"enabled": 1, "model_version": BIOMETRIC_MODEL_VERSION},
-        fields=["employee", "embedding"],
-        limit_page_length=100000,
-    ):
-        try:
-            _, _, candidate_values = _validated_embedding(candidate.embedding)
-        except frappe.ValidationError:
-            continue
-        similarity = sum(
-            left * right for left, right in zip(values, candidate_values, strict=True)
+    with embedding_cache_helpers.enrollment_lock() as acquired:
+        if not acquired:
+            frappe.throw(_("Enrollment is busy. Please try again in a moment."))
+        index = embedding_cache_helpers.get_index(BIOMETRIC_MODEL_VERSION)
+        decision = embedding_cache_helpers.decide_duplicate(
+            index, probe, threshold, review_floor
         )
-        if similarity >= DUPLICATE_SIMILARITY_THRESHOLD:
+        if decision["status"] == "block":
             return {
                 "status": "already_enrolled",
-                "employee": candidate.employee,
-                "employee_name": frappe.db.get_value("Employee", candidate.employee, "employee_name"),
+                "employee": decision["closest_employee"],
+                "employee_name": frappe.db.get_value(
+                    "Employee", decision["closest_employee"], "employee_name"
+                ),
             }
 
-    for candidate in frappe.get_all(
-        "Face Attendance Registration",
-        filters={"status": "Pending"},
-        fields=["name", "full_name", "embedding"],
-        limit_page_length=100000,
-    ):
-        if not candidate.embedding:
-            continue
-        try:
-            _, _, candidate_values = _validated_embedding(candidate.embedding)
-        except frappe.ValidationError:
-            continue
-        similarity = sum(
-            left * right for left, right in zip(values, candidate_values, strict=True)
+        pending_count = frappe.db.count("Face Attendance Registration", {"status": "Pending"})
+        if pending_count > 2000:
+            return {"status": "already_pending"}
+        pending_rows = frappe.get_all(
+            "Face Attendance Registration",
+            filters={"status": "Pending"},
+            fields=["name", "full_name", "embedding"],
+            limit_page_length=2000,
         )
-        if similarity >= DUPLICATE_SIMILARITY_THRESHOLD:
+        pending_index = EmbeddingIndex.build(
+            [
+                {"id": row.name, "embedding": row.embedding}
+                for row in pending_rows
+                if row.embedding
+            ]
+        )
+        pending_decision = embedding_cache_helpers.decide_duplicate(
+            pending_index, probe, threshold, review_floor
+        )
+        if pending_decision["status"] == "block":
+            names = {row.name: row.full_name for row in pending_rows}
             return {
                 "status": "pending_approval",
-                "registration": candidate.name,
-                "employee_name": candidate.full_name,
+                "registration": pending_decision["closest_employee"],
+                "employee_name": names.get(pending_decision["closest_employee"]),
             }
 
-    registration = frappe.get_doc({
-        "doctype": "Face Attendance Registration",
-        "full_name": full_name,
-        "phone": str(payload.get("phone") or "").strip()[:40],
-        "status": "Pending",
-        "requested_direction": "OUT" if str(payload.get("direction")).upper() == "OUT" else "IN",
-        "captured_at": captured_at,
-        "device": device.name,
-        "branch_id": device.branch_id,
-        "gate_id": device.gate_id,
-        "consent_recorded_at": now_datetime(),
-        "model_version": BIOMETRIC_MODEL_VERSION,
-        "template_version": hashlib.sha256(raw_embedding).hexdigest()[:16],
-        "sample_count": int(payload.get("sample_count") or 0),
-        "embedding": embedding,
-    }).insert(ignore_permissions=True)
-    temporary_employee = _create_temporary_employee(registration)
-    if temporary_employee:
-        registration.db_set("employee", temporary_employee)
+        registration = frappe.get_doc({
+            "doctype": "Face Attendance Registration",
+            "full_name": full_name,
+            "phone": str(payload.get("phone") or "").strip()[:40],
+            "status": "Pending",
+            "requested_direction": "OUT" if str(payload.get("direction")).upper() == "OUT" else "IN",
+            "captured_at": captured_at,
+            "device": device.name,
+            "branch_id": device.branch_id,
+            "gate_id": device.gate_id,
+            "consent_recorded_at": now_datetime(),
+            "model_version": BIOMETRIC_MODEL_VERSION,
+            "template_version": hashlib.sha256(raw_embedding).hexdigest()[:16],
+            "sample_count": int(payload.get("sample_count") or 0),
+            "embedding": embedding,
+        }).insert(ignore_permissions=True)
+        temporary_employee = _create_temporary_employee(registration)
+        if temporary_employee:
+            registration.db_set("employee", temporary_employee)
     _touch_device(device, payload)
     return {
         "status": "pending_approval",

@@ -103,6 +103,46 @@ def test_threshold_band_logic():
     assert embedding_index.classify_similarity(0.59, 0.72, 0.60) == "clear"
 
 
+def test_decide_duplicate_bands_and_exclusion():
+    import importlib.util as loader
+
+    cache_path = Path(__file__).resolve().parents[1] / "embedding_cache.py"
+    spec = loader.spec_from_file_location("face_attendance.embedding_cache", cache_path)
+    module = loader.module_from_spec(spec)
+    sys_modules = __import__("sys").modules
+    sys_modules["face_attendance"] = __import__("types").ModuleType("face_attendance")
+    sys_modules["face_attendance"].__path__ = [str(Path(__file__).resolve().parents[1])]
+    spec.loader.exec_module(module)
+    rng = random.Random(11)
+    base = unit_vector(rng)
+    near = unit_vector(rng)
+    # Make a vector with known cosine 0.65 to base: near direction blended.
+    blend = [0.65 * base[i] + math.sqrt(1 - 0.65**2) * near[i] for i in range(256)]
+    norm = math.sqrt(sum(value * value for value in blend))
+    blend = [value / norm for value in blend]
+    index = EmbeddingIndex.build(
+        [
+            {"employee": "BASE", "embedding": encode(base)},
+            {"employee": "BLEND", "embedding": encode(blend)},
+        ]
+    )
+    block = module.decide_duplicate(index, base, 0.72, 0.60)
+    assert block["status"] == "block"
+    assert block["closest_employee"] == "BASE"
+    assert block["score"] == 1.0
+    review = module.decide_duplicate(index, blend, 0.72, 0.60, exclude_id="BLEND")
+    assert review["status"] == "review"
+    assert review["closest_employee"] == "BASE"
+    block_other = module.decide_duplicate(index, blend, 0.72, 0.60, exclude_id="BASE")
+    assert block_other["status"] == "block"
+    far = module.decide_duplicate(index, [-v for v in base], 0.72, 0.60)
+    assert far == {"status": "clear"}
+    excluded = module.decide_duplicate(index, base, 0.72, 0.60, exclude_id="BASE")
+    assert excluded["closest_employee"] == "BLEND"
+    assert excluded["status"] == "review"
+    assert round(excluded["score"], 3) == excluded["score"]
+
+
 def test_settings_threshold_validation_and_defaults():
     settings_path = (
         Path(__file__).resolve().parents[1]
