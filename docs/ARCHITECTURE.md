@@ -42,3 +42,32 @@ Each event should have a UUID generated before the network request. The server m
 ```
 
 The backend should authenticate each managed device, record server receipt time, validate timestamps and return an explicit acknowledgement for every accepted event.
+
+## Roster sync and storage
+
+- Templates are scoped by branch: a template is visible only when enabled and either `all_branches = 1`
+  or an `Allowed Branch` row matches the device branch. Empty branch list means no kiosk by default.
+- `Roster Version` keeps a per-branch and a `__global__` counter; `Roster Change` records added/changed
+  and removed person ids for 30 days. `sync_roster` returns `unchanged` (no embedding read), `delta`
+  or `full` pages of 500 templates. Old kiosk versions receive a capped single full response.
+- The kiosk stores the roster as binary format v2 (`RosterFormat`, 256-record chunks, each chunk
+  AES-GCM encrypted with its own IV), reads legacy v1 files and deletes v1 after a successful v2 write.
+  The in-memory roster is one contiguous pre-normalised `TemplateMatrix`; matching is a single
+  allocation-free top-two pass O(N x 256) with parity to the legacy matcher.
+- Devices report `match_ms_p50`, `match_ms_p95` and `identify_ms_p95` in `sync_state`.
+
+## Batch ingest and follow-ups
+
+- `submit_events` locks the device row, prefetches duplicates, employees and used sequences, validates
+  events in pure Python, inserts accepted events in one bulk statement and enqueues
+  `process_followups` after commit for deliveries and idempotent `Employee Checkin` projection.
+- `accepted` means durably stored; the check-in follows within the background job target of 60 s.
+  `quarantine` reasons are unchanged (`untrusted_timestamp`, `future_timestamp`,
+  `outside_offline_window`, `stale_assignment`). Rejection reason codes include `missing_fields`,
+  `bad_uuid`, `device_mismatch`, `assignment_mismatch`, `bad_event_type`, `bad_sequence`,
+  `bad_score`, `bad_field`, `bad_timestamp`, `unknown_person`, `event_id_reused`, `sequence_used`.
+- Keyboard/device sync drains up to five batches of 100 per run, starts with a stored random 0-120 s
+  periodic delay and a 10 s punch debounce, and honours `Retry-After` for 429/503.
+- Recommended gateway limits: 10 requests/second per site with bursts, 100 KB request bodies, and
+  `submit_events` max 100 events (about 60 KB before flash evidence). Rate limits and body limits stay
+  at the gateway/proxy.

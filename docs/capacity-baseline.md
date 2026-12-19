@@ -16,15 +16,33 @@ output is recorded here.
 
 Not measured. Existing ticket numbers remain estimates and are labelled as such.
 
+## Roster sync
+
+Not measured with the load driver (no disposable Frappe site). Design targets: unchanged sync one
+indexed read under 5 ms; delta a few KB a day; scoped 25-employee site 38 KB vs 75 MB company roster.
+All remain estimates until `drive.py --scenario roster` is run on a seeded site.
+
 ## Kiosk match timings
 
-Not measured (requires a physical reference Android phone).
+Not measured (requires a physical reference Android phone). JVM reference parity/allocation test
+passes; 5,000-row scan target is under 20 ms median.
+
+## Event ingest
+
+Not measured on a seeded site (no Frappe test site). Implementation target: at most 15 database
+queries per 100-event batch and p95 under 1.5 s at 200 simultaneous devices; existing estimates
+remain labelled as estimates.
 
 ## Background jobs
 
 Not measured (no disposable Frappe site or worker). The implementation targets: webhook drain
 chunks of 200 every minute for up to 50 s, purge chunks of 5,000 in set-based SQL, reconcile 1,000
 per minute. Existing estimates remain labelled as estimates.
+
+## Enrollment duplicate checks
+
+Not measured at 5,000/50,000 templates (no harness/site). Matrix build and query targets: about 10 to
+20 ms probe product at 50,000 rows, under 60 MB per worker; estimates remain labelled estimates.
 
 ## Report query plans
 
