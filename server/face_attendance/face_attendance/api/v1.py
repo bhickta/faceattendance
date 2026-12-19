@@ -351,7 +351,12 @@ def sync_state():
     raw_body = frappe.request.get_data(cache=True)
     payload = _parse_payload(raw_body)
     device = _authenticated_device(payload.get("device_id"))
-    _verify_signature(device.public_key, raw_body, frappe.get_request_header("X-Device-Signature"))
+    _verify_signature(
+        device.public_key,
+        raw_body,
+        frappe.get_request_header("X-Device-Signature"),
+        device.name,
+    )
     _touch_device(device, payload)
     return {
         "device_id": device.device_id,
@@ -368,7 +373,12 @@ def sync_roster():
     raw_body = frappe.request.get_data(cache=True)
     payload = _parse_payload(raw_body)
     device = _authenticated_device(payload.get("device_id"))
-    _verify_signature(device.public_key, raw_body, frappe.get_request_header("X-Device-Signature"))
+    _verify_signature(
+        device.public_key,
+        raw_body,
+        frappe.get_request_header("X-Device-Signature"),
+        device.name,
+    )
     branch = device.branch_id
     branch_version, global_version = _roster_versions(branch)
     server_version = roster_helpers.combine_version(branch_version, global_version)
@@ -598,7 +608,12 @@ def submit_self_registration():
     raw_body = frappe.request.get_data(cache=True)
     payload = _parse_payload(raw_body)
     device = _authenticated_device(payload.get("device_id"))
-    _verify_signature(device.public_key, raw_body, frappe.get_request_header("X-Device-Signature"))
+    _verify_signature(
+        device.public_key,
+        raw_body,
+        frappe.get_request_header("X-Device-Signature"),
+        device.name,
+    )
 
     full_name = str(payload.get("full_name") or "").strip()
     if not 2 <= len(full_name) <= 140:
@@ -881,7 +896,12 @@ def submit_events():
     raw_body = frappe.request.get_data(cache=True)
     payload = _parse_payload(raw_body)
     device = _authenticated_device(payload.get("device_id"))
-    _verify_signature(device.public_key, raw_body, frappe.get_request_header("X-Device-Signature"))
+    _verify_signature(
+        device.public_key,
+        raw_body,
+        frappe.get_request_header("X-Device-Signature"),
+        device.name,
+    )
 
     events = payload.get("events")
     if not isinstance(events, list) or not 1 <= len(events) <= MAX_BATCH_SIZE:
@@ -978,6 +998,38 @@ def _touch_device(device, payload=None):
         device.db_set("app_version", app_version, update_modified=False)
 
 
+class _LightDevice:
+    """Device snapshot loaded with one db.get_value instead of a full document."""
+
+    def __init__(self, row):
+        for field in (
+            "name",
+            "device_id",
+            "enabled",
+            "public_key",
+            "branch_id",
+            "gate_id",
+            "assignment_version",
+            "last_received_sequence",
+            "app_version",
+            "last_sync_at",
+        ):
+            setattr(self, field, row.get(field))
+
+    def get(self, field, default=None):
+        return getattr(self, field, default) or default
+
+    def db_set(self, field, value, update_modified=True):
+        setattr(self, field, value)
+        frappe.db.set_value(
+            "Attendance Device",
+            self.name,
+            field,
+            value,
+            update_modified=update_modified,
+        )
+
+
 def _authenticated_device(device_id):
     if frappe.session.user == "Guest":
         frappe.throw(_("Authentication required"), frappe.AuthenticationError)
@@ -988,17 +1040,66 @@ def _authenticated_device(device_id):
     )
     if not name:
         frappe.throw(_("Device identity does not match authenticated user"), frappe.PermissionError)
-    device = frappe.get_doc("Attendance Device", name)
-    if not device.enabled or not device.public_key:
+    row = frappe.db.get_value(
+        "Attendance Device",
+        name,
+        [
+            "name",
+            "device_id",
+            "enabled",
+            "public_key",
+            "branch_id",
+            "gate_id",
+            "assignment_version",
+            "last_received_sequence",
+            "app_version",
+            "last_sync_at",
+        ],
+        as_dict=True,
+    )
+    if not row or not row.get("enabled") or not row.get("public_key"):
         frappe.throw(_("Device is disabled or not activated"), frappe.PermissionError)
-    return device
+    return _LightDevice(row)
 
 
-def _verify_signature(public_key_base64, raw_body, signature_base64):
+def _cache_get(key):
+    cache = getattr(frappe, "cache", None)
+    if cache is None:
+        return None
+    try:
+        getter = getattr(cache, "get_value", None) or cache().get_value
+        return getter(key)
+    except Exception:
+        return None
+
+
+def _cache_set(key, value, expires_in_sec=60):
+    cache = getattr(frappe, "cache", None)
+    if cache is None:
+        return
+    try:
+        setter = getattr(cache, "set_value", None) or cache().set_value
+        setter(key, value, expires_in_sec=expires_in_sec)
+    except Exception:
+        pass
+
+
+def _load_public_key(public_key_base64, device_name=None):
+    digest = hashlib.sha256(str(public_key_base64).encode()).hexdigest()[:16]
+    cache_key = f"face_attendance:pubkey:{device_name or 'unknown'}:{digest}"
+    cached = _cache_get(cache_key)
+    encoded = cached or public_key_base64
+    public_key = serialization.load_der_public_key(base64.b64decode(encoded, validate=True))
+    if cached is None:
+        _cache_set(cache_key, encoded, 60)
+    return public_key
+
+
+def _verify_signature(public_key_base64, raw_body, signature_base64, device_name=None):
     if not signature_base64:
         frappe.throw(_("Device signature is required"), frappe.AuthenticationError)
     try:
-        public_key = serialization.load_der_public_key(base64.b64decode(public_key_base64, validate=True))
+        public_key = _load_public_key(public_key_base64, device_name)
         if not isinstance(public_key, ec.EllipticCurvePublicKey):
             raise ValueError("Unexpected key type")
         public_key.verify(
