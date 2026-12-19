@@ -48,3 +48,12 @@ def test_clamp_page_size():
     assert roster.clamp_page_size(None) == 500
     assert roster.clamp_page_size(0) == 1
     assert roster.clamp_page_size(9999) == 500
+
+
+def test_roster_checksum_detects_drift_once():
+    first = roster.roster_checksum("A", ["T2", "T1"])
+    same = roster.roster_checksum("A", ["T1", "T2"])
+    changed = roster.roster_checksum("A", ["T1"])
+    assert first == same
+    assert roster.needs_roster_bump(first, same) is False
+    assert roster.needs_roster_bump(first, changed) is True

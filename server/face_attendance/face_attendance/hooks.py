@@ -24,6 +24,7 @@ scheduler_events = {
     "daily": [
         "face_attendance.tasks.expire_provisioning_tokens",
         "face_attendance.tasks.purge_expired_events",
+        "face_attendance.tasks.verify_roster_versions",
     ],
 }
 

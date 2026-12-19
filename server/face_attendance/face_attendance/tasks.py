@@ -1,6 +1,68 @@
 import frappe
 
 
+def _visible_template_names(branch):
+    if branch == "__global__":
+        rows = frappe.db.sql(
+            """select bt.name from `tabBiometric Template` bt
+               inner join `tabEmployee` e on e.name = bt.employee
+               where bt.enabled = 1 and coalesce(bt.all_branches, 0) = 1
+                 and coalesce(e.biometric_person_id, '') != ''
+               order by bt.name""",
+            as_dict=True,
+        )
+    else:
+        rows = frappe.db.sql(
+            """select bt.name from `tabBiometric Template` bt
+               inner join `tabEmployee` e on e.name = bt.employee
+               where bt.enabled = 1
+                 and coalesce(e.biometric_person_id, '') != ''
+                 and (
+                     coalesce(bt.all_branches, 0) = 1
+                     or exists (
+                         select 1 from `tabAllowed Branch` ab
+                         where ab.parent = bt.name and ab.branch = %s
+                     )
+                 )
+               order by bt.name""",
+            (branch,),
+            as_dict=True,
+        )
+    return [row.name for row in rows]
+
+
+def verify_roster_versions():
+    """Daily drift check: recompute per-branch template names and bump once if stale."""
+    from face_attendance import roster as roster_helpers
+
+    if not frappe.db.table_exists("Roster Version"):
+        return 0
+    rows = frappe.db.sql(
+        "select branch, version, coalesce(checksum, '') as checksum from `tabRoster Version`",
+        as_dict=True,
+    )
+    bumped = 0
+    for row in rows:
+        if row.branch == "__migrated__":
+            continue
+        names = _visible_template_names(row.branch)
+        computed = roster_helpers.roster_checksum(row.branch, names)
+        if not roster_helpers.needs_roster_bump(row.checksum, computed):
+            continue
+        frappe.db.sql(
+            """update `tabRoster Version`
+               set version = version + 1, checksum = %s
+               where branch = %s""",
+            (computed, row.branch),
+        )
+        frappe.log_error(
+            f"Roster version drift detected for branch {row.branch}; bumped once",
+            "Roster version drift",
+        )
+        bumped += 1
+    return bumped
+
+
 def reconcile_pending_checkins():
     if frappe.db.get_single_value("Face Attendance Settings", "attendance_authority") == "External Authority":
         return

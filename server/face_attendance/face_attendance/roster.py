@@ -59,6 +59,17 @@ def page_slice(rows, page_size):
     return rows[:size], None
 
 
+def roster_checksum(branch, template_names) -> str:
+    import hashlib
+
+    material = "\n".join(sorted(str(name) for name in template_names))
+    return hashlib.sha256(f"{branch}\n{material}".encode()).hexdigest()
+
+
+def needs_roster_bump(stored_checksum, computed_checksum) -> bool:
+    return str(stored_checksum or "") != str(computed_checksum or "")
+
+
 def latest_actions(changes):
     """Collapse change rows into {person_id: action}, last row wins."""
     actions = {}
