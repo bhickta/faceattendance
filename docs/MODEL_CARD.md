@@ -45,6 +45,13 @@ Release approval requires a representative, consented evaluation set and documen
 failure-to-acquire, demographic slices, lighting/camera slices, and presentation-attack results.
 Raw evaluation images must not be shipped to kiosks.
 
+## Flash and batch thresholds (provisional)
+
+Flash decision numbers in `FlashConfig` (0.76 score, 0.10 margin, 0.90 liveness, 0.92 mean liveness,
+3 of 5 frames over 400 ms, pairwise 0.85, motion 3 degrees) are provisional, uncalibrated defaults and
+never weaker than the legacy thresholds. They must be validated by the quality-gate non-inferiority
+report before any site enables flash mode.
+
 ## Legal boundary
 
 The repository records the publishers' artifact licenses and checksums; this is not a legal opinion.
