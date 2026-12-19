@@ -33,6 +33,17 @@ def test_band_selection_uses_roster_size_bands():
     assert recognition.select_recognition_band(101, bands)["threshold"] == 0.74
 
 
+def test_low_confidence_band_is_off_by_default_and_checks_margin():
+    assert recognition.is_low_confidence(0.01, 0) is False
+    assert recognition.is_low_confidence(0.01, None) is False
+    assert recognition.is_low_confidence(0.05, 0.10) is True
+    assert recognition.is_low_confidence(0.10, 0.10) is False
+    assert recognition.is_low_confidence(0.20, 0.10) is False
+    assert recognition.is_low_confidence(None, 0.10) is False
+    assert recognition.is_low_confidence("bad", 0.10) is False
+    assert recognition.is_low_confidence(0.05, "bad") is False
+
+
 def test_out_of_range_and_malformed_values_are_clamped_or_defaulted():
     bands = [
         {"max_roster": 100, "threshold": 0.1, "margin": 1.0, "liveness": "bad"},

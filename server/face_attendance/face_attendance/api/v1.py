@@ -1591,6 +1591,9 @@ def _disposition(device, event, captured_at):
         return "Quarantined", "outside_offline_window"
     if str(event["assignment_version"]) != str(device.assignment_version):
         return "Quarantined", "stale_assignment"
+    review_margin_below = frappe.db.get_single_value("Face Attendance Settings", "review_margin_below")
+    if recognition_helpers.is_low_confidence(event.get("margin"), review_margin_below):
+        return "Quarantined", "low_confidence"
     return "Accepted", None
 
 
