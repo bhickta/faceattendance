@@ -186,6 +186,16 @@ def should_record_rejected_sequence(reason):
     return reason in PERMANENT_REJECTION_REASONS
 
 
+def reconcile_cutoff(now, grace_seconds=30):
+    from datetime import timedelta
+
+    return now - timedelta(seconds=grace_seconds)
+
+
+def reconcile_eligible(creation, now, grace_seconds=30):
+    return creation is not None and creation < reconcile_cutoff(now, grace_seconds)
+
+
 def process_followups(event_ids):
     """Create webhook deliveries and Employee Checkins after the event commit."""
     import frappe

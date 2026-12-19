@@ -19,8 +19,10 @@ after_install = "face_attendance.setup.install.after_install"
 after_migrate = "face_attendance.setup.install.after_migrate"
 
 scheduler_events = {
-    "cron": {"*/5 * * * *": ["face_attendance.integrations.webhook.process_due_deliveries"]},
-    "hourly": ["face_attendance.tasks.reconcile_pending_checkins"],
+    "cron": {
+        "* * * * *": ["face_attendance.tasks.reconcile_pending_checkins"],
+        "*/5 * * * *": ["face_attendance.integrations.webhook.process_due_deliveries"],
+    },
     "daily": [
         "face_attendance.tasks.expire_provisioning_tokens",
         "face_attendance.tasks.purge_expired_events",

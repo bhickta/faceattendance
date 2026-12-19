@@ -73,20 +73,33 @@ def prune_rejected_sequences():
 
 def reconcile_pending_checkins():
     if frappe.db.get_single_value("Face Attendance Settings", "attendance_authority") == "External Authority":
-        return
-    events = frappe.get_all(
-        "Face Attendance Event",
-        filters={"disposition": "Accepted", "employee_checkin": ["is", "not set"]},
-        pluck="name",
-        limit_page_length=500,
+        return 0
+    from face_attendance.ingest import reconcile_cutoff
+
+    cutoff = reconcile_cutoff(frappe.utils.now_datetime(), 30)
+    rows = frappe.db.sql(
+        """select name, event_id, employee, device, event_type, captured_at
+           from `tabFace Attendance Event`
+           where disposition = 'Accepted' and employee_checkin is null
+             and creation < %s
+           order by creation asc
+           limit 1000
+           for update""",
+        (cutoff,),
+        as_dict=True,
     )
+    if not rows:
+        return 0
     from face_attendance.api.v1 import _create_checkin
 
-    for name in events:
+    processed = 0
+    for row in rows:
         try:
-            _create_checkin(frappe.get_doc("Face Attendance Event", name))
+            _create_checkin(row)
+            processed += 1
         except Exception:
-            frappe.log_error(frappe.get_traceback(), f"Reconcile Face Attendance Event {name}")
+            frappe.log_error(frappe.get_traceback(), f"Reconcile Face Attendance Event {row.name}")
+    return processed
 
 
 def expire_provisioning_tokens():

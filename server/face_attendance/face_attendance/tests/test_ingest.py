@@ -133,6 +133,16 @@ def test_classify_events_dedupes_and_rejects():
     assert reused[0][1:3] == ("rejected", "event_id_reused")
 
 
+def test_reconcile_eligibility_skips_fresh_rows():
+    from datetime import datetime, timedelta
+
+    now = datetime(2026, 12, 19, 12, 0, 0)
+    assert ingest.reconcile_eligible(now - timedelta(seconds=31), now) is True
+    assert ingest.reconcile_eligible(now - timedelta(seconds=29), now) is False
+    assert ingest.reconcile_eligible(None, now) is False
+    assert ingest.reconcile_cutoff(now) == now - timedelta(seconds=30)
+
+
 def test_rejected_sequence_recording_reasons():
     assert ingest.should_record_rejected_sequence("unknown_person") is True
     assert ingest.should_record_rejected_sequence("bad_score") is True
