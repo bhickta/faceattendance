@@ -107,7 +107,9 @@ data-quality checks; date windows are capped at 92 days. Values worth reviewing 
 
 ## Flash and batch lane
 
-When the server enables flash mode for a device, the kiosk shows the hands-free lane instead of the
+The current quality gate report (`docs/evaluation/flash-report.md`) is **FAIL / UNPROVEN** because
+real pilot and attack data were not collected; keep `flash_mode_enabled` off. After an owner-signed
+PASS report, enabling flash for a device lets the kiosk show the hands-free lane instead of the
 single-face buttons:
 
 - **Direction**: `IN` and `OUT` gates work as configured. On `SELECT` devices the supervisor sets the
