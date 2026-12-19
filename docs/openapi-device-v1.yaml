@@ -55,6 +55,40 @@ paths:
                   next_cursor: {type: [string, "null"]}
                   page_size: {type: integer}
                   warning: {type: string}
+  /sync_state:
+    post:
+      summary: Lease, assignment and optional recognition/flash settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [schema_version, device_id]
+              properties:
+                schema_version: {type: integer, const: 1}
+                device_id: {type: string}
+                app_version: {type: string}
+                match_ms_p50: {type: number}
+                match_ms_p95: {type: number}
+                identify_ms_p95: {type: number}
+      responses:
+        "200":
+          description: Device state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recognition_config:
+                    type: object
+                    properties:
+                      threshold: {type: number}
+                      margin: {type: number}
+                      liveness_threshold: {type: number}
+                      band_max_roster: {type: integer}
+                  flash_mode: {type: string, enum: [Shadow, On]}
+                  flash_config: {type: object}
   /submit_events:
     post:
       summary: Submit a batch of attendance events (optional flash evidence fields)

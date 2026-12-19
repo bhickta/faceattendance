@@ -19,6 +19,7 @@ from frappe.utils import add_to_date, get_system_timezone, now_datetime, today
 
 from face_attendance import embedding_cache as embedding_cache_helpers
 from face_attendance import flash_fields as flash_fields_helpers
+from face_attendance import flash_flags as flash_flags_helpers
 from face_attendance import ingest as ingest_helpers
 from face_attendance import recognition as recognition_helpers
 from face_attendance import roster as roster_helpers
@@ -371,6 +372,7 @@ def activate_device():
         "direction_mode": device.direction_mode,
         "assignment_version": device.assignment_version,
         "recognition_config": _recognition_config_for_branch(device.branch_id),
+        **_flash_config_fields(device),
         **_lease(),
     }
 
@@ -394,8 +396,16 @@ def sync_state():
         "direction_mode": device.direction_mode,
         "assignment_version": device.assignment_version,
         "recognition_config": _recognition_config_for_branch(device.branch_id),
+        **_flash_config_fields(device),
         **_lease(),
     }
+
+
+def _flash_config_fields(device):
+    enabled = frappe.db.get_single_value("Face Attendance Settings", "flash_mode_enabled")
+    config_value = frappe.db.get_single_value("Face Attendance Settings", "flash_config")
+    device_mode = device.get("flash_mode") if device.get("flash_mode") is not None else "Off"
+    return flash_flags_helpers.sync_flash_payload(enabled, device_mode, config_value)
 
 
 def _visible_roster_count(branch):
@@ -1362,6 +1372,7 @@ class _LightDevice:
             "last_received_sequence",
             "app_version",
             "last_sync_at",
+            "flash_mode",
         ):
             setattr(self, field, row.get(field))
 
@@ -1403,6 +1414,7 @@ def _authenticated_device(device_id):
             "last_received_sequence",
             "app_version",
             "last_sync_at",
+            "flash_mode",
         ],
         as_dict=True,
     )

@@ -52,6 +52,19 @@
       "fieldtype": "Table",
       "options": "Recognition Band",
       "description": "Optional per-roster-size thresholds; empty uses compiled defaults (0.72 / 0.08 / 0.85)."
+    },
+    {
+      "fieldname": "flash_mode_enabled",
+      "label": "Enable Flash Mode",
+      "fieldtype": "Check",
+      "default": "0",
+      "description": "Global kill switch. Off forces legacy flow on every device."
+    },
+    {
+      "fieldname": "flash_config",
+      "label": "Flash Config (JSON)",
+      "fieldtype": "Long Text",
+      "description": "Optional FlashConfig overrides, clamped by the kiosk."
     }
   ],
   "permissions": [
