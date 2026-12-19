@@ -34,9 +34,14 @@ data class SubmissionResult(
     val serverState: ServerState,
 )
 
-data class RosterResult(
-    val changed: Boolean,
-    val roster: BiometricRoster?,
+data class RosterSyncResponse(
+    val mode: String,
+    val rosterVersion: String,
+    val modelVersion: String?,
+    val templates: List<FaceTemplate>,
+    val removed: List<String>,
+    val nextCursor: String?,
+    val warning: String?,
 )
 
 data class SelfRegistrationResult(
@@ -73,35 +78,62 @@ class AttendanceApiClient(
         return parseServerState(post("sync_state", body))
     }
 
-    fun syncRoster(currentVersion: String?): RosterResult {
+    fun syncRoster(
+        currentVersion: String?,
+        cursor: String? = null,
+        pageSize: Int = 500,
+    ): RosterSyncResponse {
         val body = JSONObject().apply {
             put("schema_version", 1)
             put("device_id", configuration.deviceId)
             put("app_version", BuildConfig.VERSION_NAME)
             put("roster_version", currentVersion)
+            put("roster_mode", "v2")
+            put("supports_delta", true)
+            put("page_size", pageSize)
+            if (cursor != null) put("cursor", cursor)
         }.toString().toByteArray(Charsets.UTF_8)
         val root = post("sync_roster", body)
         val payload = root.optJSONObject("message") ?: root
-        val changed = payload.getBoolean("changed")
-        if (!changed) return RosterResult(false, null)
-        val templatesJson = payload.getJSONArray("templates")
-        return RosterResult(
-            changed = true,
-            roster = BiometricRoster(
-                version = payload.getString("roster_version"),
-                modelVersion = payload.getString("model_version"),
-                templates = List(templatesJson.length()) { index ->
-                    val item = templatesJson.getJSONObject(index)
-                    FaceTemplate(
-                        personId = item.getString("person_id"),
-                        displayName = item.getString("display_name"),
-                        templateVersion = item.getString("template_version"),
-                        embedding = BiometricRosterStore.decodeEmbedding(item.getString("embedding")),
-                    )
-                },
-            ),
+        val changed = payload.optBoolean("changed", false)
+        val mode = payload.optString("mode").takeIf(String::isNotBlank)
+            ?: if (changed) "full" else "unchanged"
+        if (mode == "unchanged") {
+            return RosterSyncResponse(
+                mode = mode,
+                rosterVersion = payload.getString("roster_version"),
+                modelVersion = null,
+                templates = emptyList(),
+                removed = emptyList(),
+                nextCursor = null,
+                warning = null,
+            )
+        }
+        val added = if (mode == "delta") payload.optJSONArray("added_or_changed") else payload.optJSONArray("templates")
+        val templates = if (added == null) emptyList() else List(added.length()) { index ->
+            parseTemplate(added.getJSONObject(index))
+        }
+        val removedJson = payload.optJSONArray("removed")
+        val removed = if (removedJson == null) emptyList() else List(removedJson.length()) { index ->
+            removedJson.getString(index)
+        }
+        return RosterSyncResponse(
+            mode = mode,
+            rosterVersion = payload.getString("roster_version"),
+            modelVersion = payload.optString("model_version").takeIf(String::isNotBlank),
+            templates = templates,
+            removed = removed,
+            nextCursor = payload.optString("next_cursor").takeIf(String::isNotBlank),
+            warning = payload.optString("warning").takeIf(String::isNotBlank),
         )
     }
+
+    private fun parseTemplate(item: JSONObject) = FaceTemplate(
+        personId = item.getString("person_id"),
+        displayName = item.getString("display_name"),
+        templateVersion = item.getString("template_version"),
+        embedding = BiometricRosterStore.decodeEmbedding(item.getString("embedding")),
+    )
 
     fun submitSelfRegistration(
         fullName: String,
