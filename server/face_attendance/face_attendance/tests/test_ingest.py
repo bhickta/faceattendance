@@ -131,3 +131,10 @@ def test_classify_events_dedupes_and_rejects():
         set(),
     )
     assert reused[0][1:3] == ("rejected", "event_id_reused")
+
+
+def test_rejected_sequence_recording_reasons():
+    assert ingest.should_record_rejected_sequence("unknown_person") is True
+    assert ingest.should_record_rejected_sequence("bad_score") is True
+    assert ingest.should_record_rejected_sequence("event_id_reused") is False
+    assert ingest.should_record_rejected_sequence("sequence_used") is False

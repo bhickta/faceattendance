@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from frappe import _
 from frappe.utils import add_to_date, get_system_timezone, now_datetime, today
 
+from face_attendance import ingest as ingest_helpers
 from face_attendance import roster as roster_helpers
 
 MAX_BATCH_SIZE = 100
@@ -907,24 +908,267 @@ def submit_events():
     if not isinstance(events, list) or not 1 <= len(events) <= MAX_BATCH_SIZE:
         frappe.throw(_("events must contain between 1 and {0} items").format(MAX_BATCH_SIZE))
 
-    results = []
-    for event in events:
-        savepoint = f"attendance_event_{len(results)}"
-        frappe.db.savepoint(savepoint)
-        try:
-            results.append(_ingest_event(device, event))
-        except Exception:
-            frappe.db.rollback(save_point=savepoint)
-            frappe.log_error(frappe.get_traceback(), "Face Attendance event ingestion")
-            results.append({
-                "event_id": event.get("event_id") if isinstance(event, dict) else None,
-                "status": "rejected",
-                "reason": "invalid_event",
-            })
+    # Serialise concurrent uploads from one device to avoid duplicate sequences.
+    frappe.db.sql(
+        "select name from `tabAttendance Device` where name = %s for update",
+        (device.name,),
+    )
+    valid_dicts = [event for event in events if isinstance(event, dict)]
+    existing_hashes = _existing_payload_hashes(valid_dicts)
+    person_ids = sorted(
+        {str(event.get("person_id")) for event in valid_dicts if event.get("person_id")}
+    )
+    employees = _employee_map(person_ids)
+    requested_sequences = sorted(
+        {
+            _maybe_int(event.get("device_sequence"))
+            for event in valid_dicts
+            if _maybe_int(event.get("device_sequence")) is not None
+        }
+    )
+    used_sequences = _used_sequences(device.name, requested_sequences)
+    classified = ingest_helpers.classify_events(events, device, existing_hashes, used_sequences)
 
+    now = now_datetime()
+    results = []
+    event_rows = []
+    event_fields = [
+        "name",
+        "event_id",
+        "payload_hash",
+        "device",
+        "device_sequence",
+        "employee",
+        "branch_id",
+        "gate_id",
+        "assignment_version",
+        "event_type",
+        "captured_at",
+        "captured_at_iso",
+        "received_at",
+        "boot_id",
+        "captured_at_elapsed_ms",
+        "timezone_offset_minutes",
+        "timestamp_confidence",
+        "match_score",
+        "liveness_score",
+        "model_version",
+        "template_version",
+        "roster_version",
+        "disposition",
+        "disposition_reason",
+        "creation",
+        "modified",
+        "owner",
+        "modified_by",
+        "docstatus",
+        "idx",
+    ]
+    accepted_event_ids = []
+    rejected_sequences = []
+
+    def record_rejected(event, event_id, reason):
+        results.append({"event_id": event_id, "status": "rejected", "reason": reason})
+        if ingest_helpers.should_record_rejected_sequence(reason) and isinstance(event, dict):
+            sequence = _maybe_int(event.get("device_sequence"))
+            if sequence is not None and sequence > 0:
+                rejected_sequences.append((device.name, sequence, reason))
+
+    for event, action, reason in classified:
+        event_id = (
+            str(event.get("event_id"))
+            if isinstance(event, dict) and event.get("event_id")
+            else None
+        )
+        if action == "rejected":
+            record_rejected(event, event_id, reason)
+            continue
+        if action == "duplicate":
+            results.append({"event_id": event_id, "status": "duplicate"})
+            continue
+
+        employee = employees.get(str(event.get("person_id")))
+        if not employee:
+            record_rejected(event, event_id, "unknown_person")
+            continue
+        try:
+            captured_at = _captured_at(event["captured_at"])
+        except (TypeError, ValueError):
+            record_rejected(event, event_id, "bad_timestamp")
+            continue
+        disposition, disposition_reason = _disposition(device, event, captured_at)
+        payload_hash = hashlib.sha256(
+            json.dumps(event, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        event_rows.append(
+            (
+                event_id,
+                event_id,
+                payload_hash,
+                device.name,
+                int(event["device_sequence"]),
+                employee,
+                event["branch_id"],
+                event["gate_id"],
+                str(event["assignment_version"]),
+                event["event_type"],
+                captured_at,
+                event["captured_at"],
+                now,
+                event["boot_id"],
+                event.get("captured_at_elapsed_ms"),
+                event.get("timezone_offset_minutes"),
+                event["timestamp_confidence"],
+                float(event["match_score"]),
+                float(event["liveness_score"]),
+                event["model_version"],
+                event["template_version"],
+                event["roster_version"],
+                disposition,
+                disposition_reason,
+                now,
+                now,
+                frappe.session.user,
+                frappe.session.user,
+                0,
+                0,
+            )
+        )
+        if disposition == "Accepted":
+            accepted_event_ids.append(event_id)
+            results.append({"event_id": event_id, "status": "accepted", "reason": None})
+        else:
+            results.append(
+                {
+                    "event_id": event_id,
+                    "status": "quarantined",
+                    "reason": disposition_reason,
+                }
+            )
+
+    if event_rows:
+        _bulk_insert_events(event_fields, event_rows)
+    if rejected_sequences:
+        _insert_rejected_sequences(rejected_sequences, now)
+    if accepted_event_ids:
+        frappe.enqueue(
+            "face_attendance.ingest.process_followups",
+            event_ids=accepted_event_ids,
+            queue="default",
+            enqueue_after_commit=True,
+        )
     _advance_contiguous_sequence(device)
     _touch_device(device, payload)
     return {"results": results, **_lease()}
+
+
+def _maybe_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _existing_payload_hashes(events):
+    ids = [str(event.get("event_id")) for event in events if event.get("event_id")]
+    if not ids:
+        return {}
+    placeholders = ", ".join(["%s"] * len(ids))
+    stored = {
+        row.name: row.payload_hash
+        for row in frappe.db.sql(
+            f"""select name, payload_hash from `tabFace Attendance Event`
+                where name in ({placeholders})""",
+            tuple(ids),
+            as_dict=True,
+        )
+    }
+    hashes = {}
+    for event in events:
+        event_id = str(event.get("event_id")) if event.get("event_id") else None
+        if event_id in stored:
+            incoming = hashlib.sha256(
+                json.dumps(event, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            hashes[event_id] = stored[event_id] == incoming
+    return hashes
+
+
+def _employee_map(person_ids):
+    if not person_ids:
+        return {}
+    placeholders = ", ".join(["%s"] * len(person_ids))
+    rows = frappe.db.sql(
+        f"""select name, biometric_person_id from `tabEmployee`
+            where biometric_person_id in ({placeholders})""",
+        tuple(person_ids),
+        as_dict=True,
+    )
+    return {str(row.biometric_person_id): row.name for row in rows}
+
+
+def _used_sequences(device_name, sequences):
+    if not sequences:
+        return set()
+    placeholders = ", ".join(["%s"] * len(sequences))
+    used = {
+        int(row[0])
+        for row in frappe.db.sql(
+            f"""select device_sequence from `tabFace Attendance Event`
+                where device = %s and device_sequence in ({placeholders})""",
+            (device_name, *sequences),
+        )
+    }
+    if frappe.db.table_exists("Rejected Sequence"):
+        used |= {
+            int(row[0])
+            for row in frappe.db.sql(
+                f"""select sequence from `tabRejected Sequence`
+                    where device = %s and sequence in ({placeholders})""",
+                (device_name, *sequences),
+            )
+        }
+    return used
+
+
+def _bulk_insert_events(fields, rows):
+    try:
+        frappe.db.bulk_insert(
+            "Face Attendance Event", fields=fields, values=rows, ignore_duplicates=True
+        )
+    except TypeError:
+        frappe.db.bulk_insert("Face Attendance Event", fields=fields, values=rows)
+
+
+def _insert_rejected_sequences(entries, now):
+    fields = [
+        "name",
+        "device",
+        "sequence",
+        "reason",
+        "creation",
+        "modified",
+        "owner",
+        "modified_by",
+        "docstatus",
+        "idx",
+    ]
+    rows = [
+        (
+            frappe.generate_hash(length=10),
+            device_name,
+            sequence,
+            reason,
+            now,
+            now,
+            "Administrator",
+            "Administrator",
+            0,
+            0,
+        )
+        for device_name, sequence, reason in entries
+    ]
+    frappe.db.bulk_insert("Rejected Sequence", fields=fields, values=rows)
 
 
 def _parse_payload(raw_body):
@@ -1225,29 +1469,29 @@ def _managed_attendance():
     return authority != "External Authority"
 
 
-def _create_checkin(event):
-    existing = frappe.db.get_value(
-        "Employee Checkin", {"face_attendance_event_id": event.event_id}, "name"
-    )
-    if existing:
-        event.db_set("employee_checkin", existing, update_modified=False)
-        return
-    checkin = frappe.get_doc({
-        "doctype": "Employee Checkin",
-        "employee": event.employee,
-        "time": event.captured_at,
-        "log_type": event.event_type,
-        "device_id": event.device,
-        "face_attendance_event_id": event.event_id,
-    }).insert(ignore_permissions=True)
-    event.db_set("employee_checkin", checkin.name, update_modified=False)
+_create_checkin = ingest_helpers.create_checkin
 
 
 def _advance_contiguous_sequence(device):
-    sequence = int(device.last_received_sequence or 0)
-    while frappe.db.exists(
-        "Face Attendance Event", {"device": device.name, "device_sequence": sequence + 1}
-    ):
-        sequence += 1
-    if sequence != int(device.last_received_sequence or 0):
+    last = int(device.last_received_sequence or 0)
+    stored = {
+        int(row[0])
+        for row in frappe.db.sql(
+            """select device_sequence from `tabFace Attendance Event`
+               where device = %s and device_sequence > %s""",
+            (device.name, last),
+        )
+    }
+    rejected = set()
+    if frappe.db.table_exists("Rejected Sequence"):
+        rejected = {
+            int(row[0])
+            for row in frappe.db.sql(
+                """select sequence from `tabRejected Sequence`
+                   where device = %s and sequence > %s""",
+                (device.name, last),
+            )
+        }
+    sequence = ingest_helpers.next_contiguous(last, stored, rejected)
+    if sequence != last:
         device.db_set("last_received_sequence", sequence, update_modified=False)

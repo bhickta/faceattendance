@@ -1,0 +1,15 @@
+{
+  "doctype": "DocType",
+  "name": "Rejected Sequence",
+  "module": "Face Attendance",
+  "autoname": "hash",
+  "fields": [
+    {"fieldname": "device", "label": "Device", "fieldtype": "Link", "options": "Attendance Device", "reqd": 1, "in_list_view": 1},
+    {"fieldname": "sequence", "label": "Device Sequence", "fieldtype": "Int", "reqd": 1, "in_list_view": 1},
+    {"fieldname": "reason", "label": "Reason", "fieldtype": "Data", "in_list_view": 1, "length": 140}
+  ],
+  "permissions": [
+    {"role": "System Manager", "read": 1, "delete": 1}
+  ],
+  "track_changes": 0
+}

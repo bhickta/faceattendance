@@ -1,4 +1,18 @@
-"""Pure event validation and device sequence helpers for batch ingestion."""
+"""Event validation, sequence helpers and batch ingestion follow-up jobs.
+
+Findings from reading Face Attendance Event and immutability before moving
+follow-ups out of the request path:
+- FaceAttendanceEvent.autoname sets name = event_id (no other naming side effect).
+- Its validate() only checks immutable fields on existing documents; a new row
+  has no validation side effects, so bulk_insert produces the same columns.
+- hooks.py registered after_insert -> webhook.create_deliveries; this story
+  removes that hook and calls process_followups after commit instead.
+- before_cancel and on_trash call immutability.reject_mutation, which blocks
+  non-System-Manager changes unless frappe.flags.face_attendance_maintenance
+  is set; inserts are unaffected and the immutability guard is untouched.
+- payload_hash is sha256 of canonical sorted compact JSON; sanitising fields
+  later must happen after the hash is computed.
+"""
 
 from __future__ import annotations
 
@@ -152,3 +166,167 @@ def classify_events(events, device_snapshot, existing_payload_hashes, used_seque
         seen_sequences.add(sequence)
         results.append((event, "insert", None))
     return results
+
+
+PERMANENT_REJECTION_REASONS = {
+    "unknown_person",
+    "invalid_event",
+    "bad_uuid",
+    "device_mismatch",
+    "assignment_mismatch",
+    "bad_event_type",
+    "bad_sequence",
+    "bad_score",
+    "bad_field",
+    "bad_timestamp",
+}
+
+
+def should_record_rejected_sequence(reason):
+    return reason in PERMANENT_REJECTION_REASONS
+
+
+def process_followups(event_ids):
+    """Create webhook deliveries and Employee Checkins after the event commit."""
+    import frappe
+
+    if not event_ids:
+        return
+    from frappe.utils import now_datetime
+
+    placeholders = ", ".join(["%s"] * len(event_ids))
+    rows = frappe.db.sql(
+        f"""select name, event_id, employee, device, event_type, captured_at,
+                   disposition, employee_checkin
+            from `tabFace Attendance Event`
+            where name in ({placeholders}) and disposition = 'Accepted'""",
+        tuple(event_ids),
+        as_dict=True,
+    )
+    if not rows:
+        return
+
+    destinations = frappe.get_all("Integration Destination", filters={"enabled": 1}, pluck="name")
+    if destinations:
+        event_names = [row.name for row in rows]
+        placeholders = ", ".join(["%s"] * len(event_names))
+        existing = {
+            (item.event, item.destination)
+            for item in frappe.db.sql(
+                f"""select event, destination from `tabAttendance Delivery`
+                    where event in ({placeholders})""",
+                tuple(event_names),
+                as_dict=True,
+            )
+        }
+        now = now_datetime()
+        rows_to_insert = []
+        for row in rows:
+            for destination in destinations:
+                if (row.name, destination) in existing:
+                    continue
+                rows_to_insert.append(
+                    (
+                        frappe.generate_hash(length=10),
+                        row.name,
+                        destination,
+                        "Pending",
+                        now,
+                        now,
+                        now,
+                        "Administrator",
+                        "Administrator",
+                        0,
+                        0,
+                    )
+                )
+        if rows_to_insert:
+            try:
+                frappe.db.bulk_insert(
+                    "Attendance Delivery",
+                    fields=[
+                        "name",
+                        "event",
+                        "destination",
+                        "status",
+                        "next_attempt_at",
+                        "creation",
+                        "modified",
+                        "owner",
+                        "modified_by",
+                        "docstatus",
+                        "idx",
+                    ],
+                    values=rows_to_insert,
+                    ignore_duplicates=True,
+                )
+            except TypeError:
+                frappe.db.bulk_insert(
+                    "Attendance Delivery",
+                    fields=[
+                        "name",
+                        "event",
+                        "destination",
+                        "status",
+                        "next_attempt_at",
+                        "creation",
+                        "modified",
+                        "owner",
+                        "modified_by",
+                        "docstatus",
+                        "idx",
+                    ],
+                    values=rows_to_insert,
+                )
+
+    authority = frappe.db.get_single_value("Face Attendance Settings", "attendance_authority")
+    if authority == "External Authority":
+        return
+    for row in rows:
+        try:
+            create_checkin(row)
+        except Exception:
+            frappe.log_error(frappe.get_traceback(), f"Face Attendance followup {row.name}")
+
+
+def create_checkin(event):
+    """Idempotently project one accepted event to Employee Checkin."""
+    import frappe
+
+    def value(field):
+        if isinstance(event, dict):
+            return event.get(field)
+        return getattr(event, field, None)
+
+    event_name = value("name") or value("event_id")
+    event_id = value("event_id")
+    existing = frappe.db.get_value(
+        "Employee Checkin", {"face_attendance_event_id": event_id}, "name"
+    )
+    if existing:
+        frappe.db.set_value(
+            "Face Attendance Event",
+            event_name,
+            "employee_checkin",
+            existing,
+            update_modified=False,
+        )
+        return existing
+    checkin = frappe.get_doc(
+        {
+            "doctype": "Employee Checkin",
+            "employee": value("employee"),
+            "time": value("captured_at"),
+            "log_type": value("event_type"),
+            "device_id": value("device"),
+            "face_attendance_event_id": event_id,
+        }
+    ).insert(ignore_permissions=True)
+    frappe.db.set_value(
+        "Face Attendance Event",
+        event_name,
+        "employee_checkin",
+        checkin.name,
+        update_modified=False,
+    )
+    return checkin.name

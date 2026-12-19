@@ -63,6 +63,14 @@ def verify_roster_versions():
     return bumped
 
 
+def prune_rejected_sequences():
+    if not frappe.db.table_exists("Rejected Sequence"):
+        return 0
+    cutoff = frappe.utils.add_days(frappe.utils.now_datetime(), -30)
+    frappe.db.delete("Rejected Sequence", {"creation": ["<", cutoff]})
+    return 1
+
+
 def reconcile_pending_checkins():
     if frappe.db.get_single_value("Face Attendance Settings", "attendance_authority") == "External Authority":
         return
