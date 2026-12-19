@@ -194,4 +194,13 @@ class FlashLaneControllerTest {
         controller.onFrameObservations(frames(1, "P1", 0L), 400L)
         assertEquals(1, recorder.events.size)
     }
+
+    @Test
+    fun featureFlagDefaultsOff() {
+        assertFalse(shouldEnableLane(null, null))
+        assertFalse(shouldEnableLane(false, "On"))
+        assertFalse(shouldEnableLane(true, "Off"))
+        assertTrue(shouldEnableLane(true, "On"))
+        assertTrue(shouldEnableLane(true, "Shadow"))
+    }
 }

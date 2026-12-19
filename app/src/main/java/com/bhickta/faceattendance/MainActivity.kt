@@ -23,6 +23,8 @@ import androidx.lifecycle.lifecycleScope
 import com.bhickta.faceattendance.attendance.AttendanceDirection
 import com.bhickta.faceattendance.attendance.AttendanceRepository
 import com.bhickta.faceattendance.attendance.DeviceAssignment
+import com.bhickta.faceattendance.attendance.FlashEvidence
+import com.bhickta.faceattendance.attendance.RecognitionEvidence
 import com.bhickta.faceattendance.attendance.TimestampConfidence
 import com.bhickta.faceattendance.databinding.ActivityMainBinding
 import com.bhickta.faceattendance.device.DeviceConfigurationStore
@@ -31,6 +33,16 @@ import com.bhickta.faceattendance.device.KioskController
 import com.bhickta.faceattendance.storage.AttendanceDatabase
 import com.bhickta.faceattendance.storage.DuplicatePunchException
 import com.bhickta.faceattendance.storage.SyncState
+import com.bhickta.faceattendance.flash.FaceBox
+import com.bhickta.faceattendance.flash.FlashLaneController
+import com.bhickta.faceattendance.flash.FrameObservation
+import com.bhickta.faceattendance.flash.LaneRecordResult
+import com.bhickta.faceattendance.flash.LaneRecorder
+import com.bhickta.faceattendance.flash.LaneResultAdapter
+import com.bhickta.faceattendance.flash.LaneState
+import com.bhickta.faceattendance.flash.LaneView
+import com.bhickta.faceattendance.flash.LaneViewState
+import com.bhickta.faceattendance.flash.shouldEnableLane
 import com.bhickta.faceattendance.sync.SyncScheduler
 import com.bhickta.faceattendance.ui.applyCompatInsets
 import com.bhickta.faceattendance.vision.BiometricEngine
@@ -40,6 +52,7 @@ import com.bhickta.faceattendance.vision.ActiveLivenessChallenge
 import com.bhickta.faceattendance.vision.ChallengeUpdate
 import com.bhickta.faceattendance.vision.FaceCamera
 import com.bhickta.faceattendance.vision.FaceObservation
+import com.bhickta.faceattendance.vision.OfflineBiometricEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -49,6 +62,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
@@ -66,6 +80,9 @@ class MainActivity : AppCompatActivity() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastFaceSeenAt = 0L
     private var processingGuard: Job? = null
+    private var flashLaneController: FlashLaneController? = null
+    private var laneResultAdapter: LaneResultAdapter? = null
+    private var lastLaneSyncRequestAt = 0L
 
     private val provisionDevice = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -104,6 +121,7 @@ class MainActivity : AppCompatActivity() {
             binding.faceStatus.setText(R.string.device_not_provisioned)
             provisionDevice.launch(Intent(this, ProvisioningActivity::class.java))
         } else {
+            configureFlashLane()
             startCameraIfPermitted()
         }
     }
@@ -208,9 +226,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCamera() {
+        val laneFrameCallback: ((android.graphics.Bitmap) -> Unit)? =
+            if (flashLaneController != null) {
+                { bitmap -> onLaneFrame(bitmap) }
+            } else {
+                null
+            }
         faceCamera = FaceCamera(
             activity = this,
             previewView = binding.cameraPreview,
+            onAnalysisFrame = laneFrameCallback,
             onFaceObserved = { observation ->
                 runOnUiThread {
                     val now = SystemClock.elapsedRealtime()
@@ -226,7 +251,10 @@ class MainActivity : AppCompatActivity() {
                     updateButtons()
                 }
             },
-        ).also { it.start() }
+        ).also {
+            it.setFlashFramesEnabled(flashLaneController != null)
+            it.start()
+        }
         updateButtons()
     }
 
@@ -243,8 +271,10 @@ class MainActivity : AppCompatActivity() {
         val prepared = biometricEngine.isEnrollmentReady && configuration != null
         val enabled = faceReady && !processing && prepared
         val mode = configuration?.directionMode ?: "SELECT"
-        binding.checkInButton.visibility = if (mode == "OUT") View.GONE else View.VISIBLE
-        binding.checkOutButton.visibility = if (mode == "IN") View.GONE else View.VISIBLE
+        val lane = flashLaneController
+        val laneActive = lane != null && lane.state != LaneState.DISABLED && !lane.legacyButtonsVisible
+        binding.checkInButton.visibility = if (mode == "OUT" || laneActive) View.GONE else View.VISIBLE
+        binding.checkOutButton.visibility = if (mode == "IN" || laneActive) View.GONE else View.VISIBLE
         binding.checkInButton.isEnabled = enabled
         binding.checkOutButton.isEnabled = enabled
         if (configuration != null && !ClockTrust.hasValidAuthorization(configuration)) {
@@ -257,6 +287,196 @@ class MainActivity : AppCompatActivity() {
             processingGuard = null
         }
         updateEngineStatus()
+    }
+
+    private fun configureFlashLane() {
+        val configuration = DeviceConfigurationStore(this).get() ?: return
+        if (!shouldEnableLane(configuration.flashModeEnabled, configuration.flashMode)) {
+            binding.laneContainer.visibility = View.GONE
+            return
+        }
+        binding.laneContainer.visibility = View.VISIBLE
+        laneResultAdapter = LaneResultAdapter(
+            container = binding.laneResults,
+            formatDirection = { direction ->
+                getString(
+                    if (direction == AttendanceDirection.IN) {
+                        R.string.lane_direction_in
+                    } else {
+                        R.string.lane_direction_out
+                    },
+                )
+            },
+            formatRepeat = { time -> getString(R.string.lane_already_recorded, time) },
+        )
+        val controller = FlashLaneController(
+            recorder = LaneRecorder { _, confirmation, direction ->
+                recordLanePunch(confirmation, direction)
+            },
+            rosterSize = { biometricEngine.rosterSize },
+            authorizationValid = {
+                DeviceConfigurationStore(this).get()?.let { ClockTrust.hasValidAuthorization(it) } == true
+            },
+            directionMode = configuration.directionMode,
+            killSwitch = { DeviceConfigurationStore(this).get()?.flashModeEnabled != true },
+            view = LaneView { state -> runOnUiThread { renderLane(state) } },
+        )
+        if (configuration.directionMode == "SELECT") {
+            binding.laneDirectionBadge.setOnClickListener {
+                controller.setDirection(
+                    if (controller.direction == AttendanceDirection.IN) {
+                        AttendanceDirection.OUT
+                    } else {
+                        AttendanceDirection.IN
+                    },
+                )
+            }
+        }
+        flashLaneController = controller
+        renderLane(
+            LaneViewState(
+                state = LaneState.IDLE,
+                direction = controller.direction,
+                results = emptyList(),
+                directionToggleVisible = controller.directionToggleVisible,
+            ),
+        )
+    }
+
+    private fun onLaneFrame(bitmap: android.graphics.Bitmap) {
+        val controller = flashLaneController ?: run {
+            bitmap.recycle()
+            return
+        }
+        if (processing) {
+            bitmap.recycle()
+            return
+        }
+        lifecycleScope.launch {
+            val results = runCatching {
+                withContext(Dispatchers.Default) { biometricEngine.analyzeFrame(bitmap, 4) }
+            }.getOrDefault(emptyList())
+            if (!bitmap.isRecycled) bitmap.recycle()
+            val now = SystemClock.elapsedRealtime()
+            val observations = results.map { result ->
+                FrameObservation(
+                    trackId = result.trackId,
+                    timestampMs = now,
+                    faceBox = result.faceBox,
+                    yaw = result.yaw,
+                    roll = result.roll,
+                    eyeOpenProbability = result.eyeOpenProbability,
+                    qualityOk = result.qualityOk,
+                    livenessScore = result.livenessScore ?: 0f,
+                    topPersonId = result.topPersonId,
+                    topScore = result.topScore,
+                    runnerUpScore = result.runnerUpScore,
+                    embedding = result.embedding ?: FloatArray(0),
+                )
+            }
+            controller.onFrameObservations(
+                observations,
+                nowMs = now,
+                engineFailure = results.any { it.error != null },
+            )
+        }
+    }
+
+    private fun renderLane(state: LaneViewState) {
+        laneResultAdapter?.submit(state.results)
+        binding.laneDirectionBadge.text = getString(
+            if (state.direction == AttendanceDirection.IN) {
+                R.string.lane_direction_in
+            } else {
+                R.string.lane_direction_out
+            },
+        )
+        val hint = when {
+            state.message != null -> state.message
+            state.escalationStage?.name == "SHOW_BUTTONS" -> getString(R.string.face_ready)
+            state.escalationStage != null -> getString(R.string.lane_look_at_camera)
+            state.results.isNotEmpty() && state.state == LaneState.CONFIRMED ->
+                getString(R.string.lane_step_up)
+            else -> getString(R.string.lane_step_up)
+        }
+        binding.laneHint.text = hint
+        if (state.state == LaneState.DISABLED) {
+            binding.laneContainer.visibility = View.GONE
+            flashLaneController = null
+            faceCamera?.setFlashFramesEnabled(false)
+            updateButtons()
+        }
+    }
+
+    private suspend fun recordLanePunch(
+        confirmation: com.bhickta.faceattendance.flash.Decision.Confirm,
+        direction: AttendanceDirection,
+    ): LaneRecordResult {
+        val configuration = DeviceConfigurationStore(this).get()
+            ?: return LaneRecordResult.Failed()
+        val confidence = ClockTrust.timestampConfidence(contentResolver, configuration)
+        val bootCount = Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, -1)
+        val liveness = confirmation.contributingFrames.map { it.livenessScore }.average().toFloat()
+        val runnerUp = confirmation.contributingFrames.map { it.runnerUpScore }.average().toFloat()
+        val margin = (confirmation.score - runnerUp).coerceAtLeast(0f).toDouble()
+        val evidence = RecognitionEvidence(
+            personId = confirmation.personId,
+            matchScore = confirmation.score.coerceIn(0f, 1f).toDouble(),
+            livenessScore = liveness.coerceIn(0f, 1f).toDouble(),
+            modelVersion = OfflineBiometricEngine.MODEL_VERSION,
+            templateVersion = "flash",
+            rosterVersion = "",
+            runnerUpScore = runnerUp.toDouble(),
+            margin = margin,
+            flashEvidence = FlashEvidence(
+                captureMode = "FLASH",
+                captureGroupId = UUID.randomUUID().toString(),
+                groupSize = 1,
+                trackAgeMs = confirmation.trackAgeMs.coerceAtMost(60_000L).toInt(),
+                framesUsed = confirmation.framesUsed,
+                escalated = false,
+                directionSource = if (configuration.directionMode == "SELECT") "TOGGLE" else "GATE",
+            ),
+        )
+        val outcome = runCatching {
+            withContext(Dispatchers.IO) {
+                AttendanceRepository(
+                    AttendanceDatabase.get(this@MainActivity).attendanceEventDao(),
+                ).record(
+                    evidence = evidence,
+                    assignment = DeviceAssignment(
+                        deviceId = configuration.deviceId,
+                        branchId = configuration.branchId,
+                        gateId = configuration.gateId,
+                        assignmentVersion = configuration.assignmentVersion,
+                    ),
+                    direction = direction,
+                    bootId = "boot-$bootCount",
+                    timestampConfidence = confidence,
+                )
+            }
+        }
+        val timeLabel = java.time.LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
+        return outcome.fold(
+            onSuccess = {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastLaneSyncRequestAt >= 10_000L) {
+                    lastLaneSyncRequestAt = now
+                    SyncScheduler.requestNow(this)
+                }
+                LaneRecordResult.Recorded(
+                    displayName = confirmation.personId,
+                    timeLabel = timeLabel,
+                )
+            },
+            onFailure = { error ->
+                if (error === DuplicatePunchException) {
+                    LaneRecordResult.Duplicate(timeLabel = timeLabel, displayName = confirmation.personId)
+                } else {
+                    LaneRecordResult.Failed()
+                }
+            },
+        )
     }
 
     private fun updateEngineStatus() {

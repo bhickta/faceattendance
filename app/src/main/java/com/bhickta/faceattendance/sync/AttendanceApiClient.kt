@@ -31,6 +31,9 @@ data class ServerState(
     val recognitionThreshold: Double? = null,
     val recognitionMargin: Double? = null,
     val recognitionLivenessThreshold: Double? = null,
+    val flashModeEnabled: Boolean? = null,
+    val flashMode: String? = null,
+    val flashConfigJson: String? = null,
 )
 
 data class SubmissionResult(
@@ -253,6 +256,9 @@ class AttendanceApiClient(
             recognitionThreshold = recognition?.optDoubleOrNull("threshold"),
             recognitionMargin = recognition?.optDoubleOrNull("margin"),
             recognitionLivenessThreshold = recognition?.optDoubleOrNull("liveness_threshold"),
+            flashModeEnabled = if (payload.has("flash_mode_enabled")) payload.optBoolean("flash_mode_enabled") else null,
+            flashMode = payload.optString("flash_mode").takeIf(String::isNotBlank),
+            flashConfigJson = payload.optJSONObject("flash_config")?.toString(),
         )
     }
 
