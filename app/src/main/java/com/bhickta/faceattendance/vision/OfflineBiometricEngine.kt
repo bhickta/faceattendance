@@ -7,6 +7,7 @@ import android.graphics.Rect
 import com.bhickta.faceattendance.attendance.BiometricTimingStats
 import com.bhickta.faceattendance.attendance.RecognitionEvidence
 import com.bhickta.faceattendance.device.DeviceConfigurationStore
+import com.bhickta.faceattendance.flash.FaceBox
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
@@ -58,6 +59,23 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
             .setMinFaceSize(0.1f)
             .build(),
     )
+    private val trackingDetector: FaceDetector by lazy {
+        runCatching {
+            FaceDetection.getClient(
+                FaceDetectorOptions.Builder()
+                    .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+                    .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+                    .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+                    .setMinFaceSize(0.1f)
+                    .enableTracking()
+                    .build(),
+            )
+        }.getOrElse { detector }
+    }
+    private val frameProcessor = FaceFrameProcessor()
+    @Volatile private var consecutiveFlashFailures = 0
+    @Volatile var isFlashDisabled: Boolean = false
+        private set
     private val initialization = runCatching {
         check(OpenCVLoader.initLocal()) { "OpenCV native runtime failed to initialize" }
         Models(
@@ -65,6 +83,7 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
             passiveLiveness = LIVENESS_ASSETS.map(::loadModel),
         )
     }
+    private val stages = initialization.map { FaceStages(it.recognition, it.passiveLiveness) }
 
     override val isReady: Boolean
         get() = initialization.isSuccess && (rosterStore.get()?.matrix?.size ?: 0) > 0
@@ -139,8 +158,127 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
         )
     }
 
+    override suspend fun analyzeFrame(frame: Bitmap, budget: Int): List<FaceResult> {
+        if (isFlashDisabled) return emptyList()
+        val stages = stages.getOrElse { return emptyList() }
+        val roster = rosterStore.get() ?: return emptyList()
+        if (roster.matrix.size == 0) return emptyList()
+        val working = downscale(frame)
+        val mat = Mat()
+        return try {
+            Utils.bitmapToMat(working, mat)
+            val faces = detectTracked(working)
+                .filter {
+                    val box = it.boundingBox
+                    box.width() >= MINIMUM_FLASH_FACE_PIXELS &&
+                        box.height() >= MINIMUM_FLASH_FACE_PIXELS &&
+                        it.trackingId != null
+                }
+                .take(MAXIMUM_TRACKED_FACES)
+            val nowMs = System.nanoTime() / 1_000_000L
+            val candidates = faces.map { face ->
+                val box = face.boundingBox
+                val faceBox = FaceBox(box.left.toFloat(), box.top.toFloat(), box.right.toFloat(), box.bottom.toFloat())
+                val rawId = face.trackingId ?: -1
+                val stableId = frameProcessor.resolveTrackId(rawId, faceBox)
+                Triple(stableId, face, faceBox)
+            }
+            val selectedIds = frameProcessor.selectIds(
+                candidates.map { it.first to it.third },
+                nowMs = nowMs,
+                budget = budget,
+            )
+            val config = RecognitionConfigStore.current
+            val results = candidates
+                .filter { it.first in selectedIds }
+                .distinctBy { it.first }
+                .map { (trackId, face, faceBox) ->
+                    try {
+                        if (!stages.passesPoseAndSize(face, mat)) {
+                            return@map FaceResult(
+                                trackId = trackId,
+                                faceBox = faceBox,
+                                qualityOk = false,
+                                qualityRejectedReason = "pose_or_size",
+                            )
+                        }
+                        val quality = stages.imageQuality(mat, face.boundingBox)
+                        if (!quality.acceptable) {
+                            return@map FaceResult(
+                                trackId = trackId,
+                                faceBox = faceBox,
+                                qualityOk = false,
+                                qualityRejectedReason = "image_quality",
+                            )
+                        }
+                        val liveness = stages.passiveLiveness(mat, face.boundingBox)
+                        val aligned = stages.align(mat, face)
+                            ?: return@map FaceResult(
+                                trackId = trackId,
+                                faceBox = faceBox,
+                                qualityOk = false,
+                                qualityRejectedReason = "landmarks",
+                                livenessScore = liveness,
+                            )
+                        val vector = try {
+                            stages.embedding(aligned)
+                        } finally {
+                            aligned.release()
+                        }
+                        val match = if (liveness >= config.livenessThreshold) {
+                            CosineMatcher.best(
+                                probe = vector,
+                                matrix = roster.matrix,
+                                threshold = config.threshold,
+                                minimumMargin = config.margin,
+                            )
+                        } else {
+                            null
+                        }
+                        FaceResult(
+                            trackId = trackId,
+                            faceBox = faceBox,
+                            qualityOk = true,
+                            livenessScore = liveness,
+                            topPersonId = match?.template?.personId,
+                            topScore = match?.similarity ?: 0f,
+                            runnerUpScore = match?.runnerUp ?: 0f,
+                            embedding = vector,
+                        )
+                    } catch (error: Throwable) {
+                        FaceResult(
+                            trackId = trackId,
+                            faceBox = faceBox,
+                            qualityOk = false,
+                            error = error.message ?: "unavailable",
+                        )
+                    }
+                }
+            if (results.any { it.error != null }) {
+                consecutiveFlashFailures += 1
+                if (consecutiveFlashFailures >= MAXIMUM_FLASH_FAILURES) isFlashDisabled = true
+            } else if (results.isNotEmpty()) {
+                consecutiveFlashFailures = 0
+            }
+            results
+        } catch (_: Throwable) {
+            consecutiveFlashFailures += 1
+            if (consecutiveFlashFailures >= MAXIMUM_FLASH_FAILURES) isFlashDisabled = true
+            emptyList()
+        } finally {
+            mat.release()
+            if (working !== frame) working.recycle()
+        }
+    }
+
+    private suspend fun detectTracked(bitmap: Bitmap): List<Face> = suspendCancellableCoroutine { continuation ->
+        trackingDetector.process(InputImage.fromBitmap(bitmap, 0))
+            .addOnSuccessListener { if (continuation.isActive) continuation.resume(it) }
+            .addOnFailureListener { if (continuation.isActive) continuation.resume(emptyList()) }
+    }
+
     private suspend fun capture(bitmap: Bitmap): CaptureResult {
-        val models = initialization.getOrElse {
+        val stages = stages.getOrElse {
             return CaptureResult.Unavailable("Model initialization failed")
         }
         val working = downscale(bitmap)
@@ -151,16 +289,16 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
             if (faces.size > 1) return CaptureResult.QualityRejected("multiple_faces")
             val face = faces.single()
             Utils.bitmapToMat(working, frame)
-            if (!passesPoseAndSize(face, frame)) return CaptureResult.QualityRejected("pose_or_size")
-            val quality = imageQuality(frame, face.boundingBox)
+            if (!stages.passesPoseAndSize(face, frame)) return CaptureResult.QualityRejected("pose_or_size")
+            val quality = stages.imageQuality(frame, face.boundingBox)
             if (!quality.acceptable) return CaptureResult.QualityRejected("image_quality")
-            val liveness = passiveLiveness(models.passiveLiveness, frame, face.boundingBox)
+            val liveness = stages.passiveLiveness(frame, face.boundingBox)
             if (liveness < RecognitionConfigStore.current.livenessThreshold) {
                 return CaptureResult.LivenessFailed
             }
-            val aligned = align(frame, face) ?: return CaptureResult.QualityRejected("landmarks")
+            val aligned = stages.align(frame, face) ?: return CaptureResult.QualityRejected("landmarks")
             val vector = try {
-                embedding(models.recognition, aligned)
+                stages.embedding(aligned)
             } finally {
                 aligned.release()
             }
@@ -191,179 +329,6 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
             .addOnFailureListener { if (continuation.isActive) continuation.resume(emptyList()) }
     }
 
-    private fun passesPoseAndSize(face: Face, frame: Mat): Boolean {
-        val box = face.boundingBox
-        val coverage = box.width().toDouble() * box.height() / (frame.width() * frame.height())
-        return box.width() >= MINIMUM_FACE_PIXELS &&
-            box.height() >= MINIMUM_FACE_PIXELS &&
-            coverage >= MINIMUM_FACE_COVERAGE &&
-            abs(face.headEulerAngleY) <= MAXIMUM_YAW_DEGREES &&
-            abs(face.headEulerAngleZ) <= MAXIMUM_ROLL_DEGREES
-    }
-
-    private fun imageQuality(frame: Mat, box: Rect): ImageQuality {
-        val bounded = boundedRect(box, frame.width(), frame.height()) ?: return ImageQuality(false)
-        val face = frame.submat(bounded)
-        val gray = Mat()
-        val laplacian = Mat()
-        val mean = MatOfDouble()
-        val deviation = MatOfDouble()
-        return try {
-            Imgproc.cvtColor(face, gray, Imgproc.COLOR_RGBA2GRAY)
-            Imgproc.Laplacian(gray, laplacian, CvType.CV_64F)
-            Core.meanStdDev(laplacian, mean, deviation)
-            val brightness = Core.mean(gray).`val`[0]
-            val sharpness = deviation.get(0, 0)[0] * deviation.get(0, 0)[0]
-            ImageQuality(
-                brightness in MINIMUM_BRIGHTNESS..MAXIMUM_BRIGHTNESS &&
-                    sharpness >= MINIMUM_LAPLACIAN_VARIANCE,
-            )
-        } finally {
-            face.release()
-            gray.release()
-            laplacian.release()
-            mean.release()
-            deviation.release()
-        }
-    }
-
-    private fun passiveLiveness(models: List<Net>, frame: Mat, box: Rect): Float {
-        val scales = floatArrayOf(2.7f, 4f)
-        return models.indices.map { index ->
-            val crop = scaledCrop(frame, box, scales[index])
-            val bgr = Mat()
-            val blob: Mat
-            try {
-                Imgproc.cvtColor(crop, bgr, Imgproc.COLOR_RGBA2BGR)
-                // The pinned MiniFASNet checkpoints expect raw 0-255 BGR input:
-                // upstream's ToTensor returns img.float() without dividing by 255.
-                blob = Dnn.blobFromImage(
-                    bgr,
-                    1.0,
-                    Size(80.0, 80.0),
-                    Scalar(0.0),
-                    false,
-                    false,
-                )
-            } finally {
-                crop.release()
-            }
-            try {
-                models[index].setInput(blob)
-                val output = models[index].forward()
-                try {
-                    softmax(output)[LIVE_CLASS_INDEX]
-                } finally {
-                    output.release()
-                }
-            } finally {
-                blob.release()
-                bgr.release()
-            }
-        }.average().toFloat()
-    }
-
-    private fun align(frame: Mat, face: Face): Mat? {
-        val leftEye = face.landmark(FaceLandmark.LEFT_EYE) ?: return null
-        val rightEye = face.landmark(FaceLandmark.RIGHT_EYE) ?: return null
-        val leftMouth = face.landmark(FaceLandmark.MOUTH_LEFT) ?: return null
-        val rightMouth = face.landmark(FaceLandmark.MOUTH_RIGHT) ?: return null
-        val mouth = PointF(
-            (leftMouth.x + rightMouth.x) / 2f,
-            (leftMouth.y + rightMouth.y) / 2f,
-        )
-        val source = MatOfPoint2f(
-            Point(leftEye.x.toDouble(), leftEye.y.toDouble()),
-            Point(rightEye.x.toDouble(), rightEye.y.toDouble()),
-            Point(mouth.x.toDouble(), mouth.y.toDouble()),
-        )
-        val destination = MatOfPoint2f(
-            Point(40.3928, 59.0815),
-            Point(87.3757, 59.0815),
-            Point(64.1881, 105.5481),
-        )
-        val transform = Imgproc.getAffineTransform(source, destination)
-        val aligned = Mat()
-        try {
-            Imgproc.warpAffine(
-                frame,
-                aligned,
-                transform,
-                Size(RECOGNITION_SIZE.toDouble(), RECOGNITION_SIZE.toDouble()),
-                Imgproc.INTER_LINEAR,
-                Core.BORDER_REPLICATE,
-            )
-            return aligned
-        } catch (error: Throwable) {
-            aligned.release()
-            throw error
-        } finally {
-            source.release()
-            destination.release()
-            transform.release()
-        }
-    }
-
-    private fun embedding(model: Net, alignedRgba: Mat): FloatArray {
-        val bgr = Mat()
-        Imgproc.cvtColor(alignedRgba, bgr, Imgproc.COLOR_RGBA2BGR)
-        val blob = Dnn.blobFromImage(bgr, 1.0, Size(128.0, 128.0), Scalar(0.0), false, false)
-        return try {
-            model.setInput(blob)
-            val output = model.forward()
-            try {
-                val values = FloatArray(BiometricRosterStore.EMBEDDING_SIZE)
-                output.get(intArrayOf(0, 0, 0, 0), values)
-                CosineMatcher.normalize(values)
-            } finally {
-                output.release()
-            }
-        } finally {
-            blob.release()
-            bgr.release()
-        }
-    }
-
-    private fun scaledCrop(frame: Mat, box: Rect, scale: Float): Mat {
-        val centerX = box.exactCenterX()
-        val centerY = box.exactCenterY()
-        val width = min(frame.width().toFloat(), box.width() * scale)
-        val height = min(frame.height().toFloat(), box.height() * scale)
-        var left = centerX - width / 2f
-        var top = centerY - height / 2f
-        left = left.coerceIn(0f, frame.width() - width)
-        top = top.coerceIn(0f, frame.height() - height)
-        val region = CvRect(left.toInt(), top.toInt(), max(1, width.toInt()), max(1, height.toInt()))
-        val crop = frame.submat(region)
-        val resized = Mat()
-        try {
-            Imgproc.resize(crop, resized, Size(80.0, 80.0))
-            return resized
-        } finally {
-            crop.release()
-        }
-    }
-
-    private fun boundedRect(box: Rect, width: Int, height: Int): CvRect? {
-        val left = box.left.coerceIn(0, width - 1)
-        val top = box.top.coerceIn(0, height - 1)
-        val right = box.right.coerceIn(left + 1, width)
-        val bottom = box.bottom.coerceIn(top + 1, height)
-        if (right <= left || bottom <= top) return null
-        return CvRect(left, top, right - left, bottom - top)
-    }
-
-    private fun softmax(output: Mat): FloatArray {
-        val logits = FloatArray(output.total().toInt())
-        output.get(0, 0, logits)
-        val maximum = logits.max()
-        val exponentials = logits.map { exp((it - maximum).toDouble()) }
-        val total = exponentials.sum()
-        return FloatArray(logits.size) { (exponentials[it] / total).toFloat() }
-    }
-
-    private fun Face.landmark(type: Int): PointF? = getLandmark(type)?.position
-
     private fun loadModel(assetName: String): Net {
         val target = File(appContext.codeCacheDir, assetName.substringAfterLast('/'))
         if (!target.exists() || target.length() != appContext.assets.open(assetName).use { it.available().toLong() }) {
@@ -379,10 +344,9 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
 
     override fun close() {
         detector.close()
+        if (trackingDetector !== detector) trackingDetector.close()
         initialization.getOrNull()?.close()
     }
-
-    private data class ImageQuality(val acceptable: Boolean)
 
     private sealed interface CaptureResult {
         data class Success(val embedding: FloatArray, val livenessScore: Float) : CaptureResult
@@ -402,18 +366,12 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
             "models/2.7_80x80_MiniFASNetV2.onnx",
             "models/4_0_0_80x80_MiniFASNetV1SE.onnx",
         )
-        private const val RECOGNITION_SIZE = 128
-        private const val LIVE_CLASS_INDEX = 1
         private const val MATCH_THRESHOLD = 0.72f
         private const val MINIMUM_MATCH_MARGIN = 0.08f
         private const val LIVENESS_THRESHOLD = 0.85f
-        private const val MINIMUM_FACE_PIXELS = 140
-        private const val MINIMUM_FACE_COVERAGE = 0.02
-        private const val MAXIMUM_YAW_DEGREES = 25f
-        private const val MAXIMUM_ROLL_DEGREES = 20f
-        private const val MINIMUM_BRIGHTNESS = 35.0
-        private const val MAXIMUM_BRIGHTNESS = 230.0
-        private const val MINIMUM_LAPLACIAN_VARIANCE = 45.0
         private const val MAXIMUM_WORKING_DIMENSION = 1280
+        private const val MINIMUM_FLASH_FACE_PIXELS = 140
+        private const val MAXIMUM_TRACKED_FACES = 8
+        private const val MAXIMUM_FLASH_FAILURES = 3
     }
 }
