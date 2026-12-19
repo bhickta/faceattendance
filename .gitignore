@@ -8,3 +8,4 @@ captures/
 .cxx/
 __pycache__/
 *.py[cod]
+tools/loadtest/keys.json
