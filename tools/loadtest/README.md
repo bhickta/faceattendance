@@ -24,4 +24,13 @@ deterministic (`LT-SITE-*`, `LT-<site>-<n>`, `LT-EMP-*`, `LT-E-*`).
 ## Driver
 
 `drive.py` signs request bodies with the synthetic device keys and replays `sync_state`,
-`sync_roster` and `submit_events` at a target rate with jitter.
+`sync_roster` and `submit_events` at a target rate with jitter (or burst).
+
+```bash
+python tools/loadtest/drive.py --scenario ingest --devices 200 --duration 60 \
+  --base-url https://test.example.invalid --api-key KEY --api-secret SECRET \
+  --keys tools/loadtest/keys.json --json-out /tmp/ingest.json
+```
+
+Wrong signing keys produce HTTP 401/403 counts and a non-zero exit. Scenarios: `ingest`, `roster`,
+`state`, `mixed`. Pure signing/percentile/schedule tests: `python -m pytest tools/loadtest -q`.
