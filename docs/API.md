@@ -13,12 +13,42 @@ with the P-256 key bound at activation (header `X-Device-Signature`). Every body
 | --- | --- | --- |
 | `activate_device` | POST (guest) | Exchange a one-time activation token + public key for API credentials. |
 | `sync_state` | POST | Lease, assignment (`branch`, `gate`, `direction mode`) and server time. |
-| `sync_roster` | POST | Branch roster of normalized templates, versioned by SHA-256. |
+| `sync_roster` | POST | Branch-scoped roster: unchanged, delta or paged full response (see below). |
 | `submit_events` | POST | Idempotent batch of attendance events (max 100). |
 | `submit_self_registration` | POST | Unknown person self-registration for HR approval. |
 
 Signing: `signature = base64(ECDSA_SHA256(private_key, raw_body))`. Event ingestion is idempotent on
 `event_id` and rejects reused device sequences.
+
+`submit_events` returns `results[]` with `accepted`, `quarantined`, `duplicate` or `rejected` status.
+`accepted` means the event row is durably stored; the `Employee Checkin` projection and webhook
+deliveries follow in a background job (target under 60 s). Rejection reason codes are
+`missing_fields`, `bad_uuid`, `device_mismatch`, `assignment_mismatch`, `bad_event_type`,
+`bad_sequence`, `bad_score`, `bad_field`, `bad_timestamp`, `unknown_person`, `event_id_reused` and
+`sequence_used`. Old app versions sending `schema_version: 1` keep working. Recommended gateway limits:
+100 KB body, 10 requests/second per site, 100 events per `submit_events` (about 60 KB).
+
+### Roster sync v2
+
+A `Biometric Template` is visible to a branch kiosk only when it is enabled and either
+`all_branches = 1` or one of its `Allowed Branch` rows matches the device branch. An empty branch list
+means **no kiosk** unless `all_branches` is checked (default off). The migration patch preserves old
+visibility by setting `all_branches = 1` on pre-existing templates that had no branches.
+
+New kiosks send `roster_mode: "v2"`, `roster_version` from the last sync and optional `cursor` and
+`page_size` (1 to 500).
+
+| Response `mode` | Fields | Meaning |
+| --- | --- | --- |
+| `unchanged` | `changed: false`, `roster_version`, `model_version` | Server version matches; no embeddings read. |
+| `delta` | `changed: true`, `roster_version`, `added_or_changed[]`, `removed[]` | Apply changes and set version atomically after the data. |
+| `full` | `changed: true`, `roster_version`, `templates[]`, `next_cursor` | Page through with `cursor` until `next_cursor` is null, then swap the local roster. |
+
+`roster_version` is `"<branch_version>:<global_version>"`. If the kiosk version is unknown or older
+than the 30-day retained change log, the server returns `full`. When the visible roster exceeds
+`Face Attendance Settings.max_roster_size` (default 5,000), the response includes a `warning` string.
+Old app versions that send only `roster_version` still receive a valid single-response full roster
+capped at `max_roster_size`. The OpenAPI contract is in `docs/openapi-device-v1.yaml`.
 
 ## Integration API (`face_attendance.api.insights`)
 
@@ -34,8 +64,14 @@ Read-only, role-checked (`System Manager` or `HR Manager`), paginated (`page`, `
 | `my_attendance` | The signed-in employee's own summary (employee portal). |
 
 Parameters for `attendance_summary` / `attendance_events`:
-`from_date`, `to_date` (`YYYY-MM-DD`, default last 30 days), `branch`, `employee` (summary/events),
-`disposition` (events), `page`, `page_size`.
+`from_date`, `to_date` (`YYYY-MM-DD`, default last 30 days, maximum window 92 days), `branch`,
+`employee` (summary/events), `disposition` (events), `page`, `page_size`.
+
+`attendance_events` supports keyset pagination with the opaque `cursor` parameter: follow
+`next_cursor` while `has_more` is true, ordered by `(captured_at, name)`. Offset `page` still works
+up to 10,000 rows; beyond that the API asks for a cursor. `attendance_summary` returns `has_more`
+and a nullable `total` (`null` while more pages exist) and uses `limit + 1` instead of a full count.
+See `docs/openapi-insights-v1.yaml`.
 
 Example:
 

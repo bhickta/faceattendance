@@ -1,7 +1,6 @@
 import hashlib
 import hmac
 import ipaddress
-import json
 import socket
 import time
 from datetime import timedelta
@@ -11,7 +10,12 @@ import frappe
 import requests
 from frappe.utils import add_to_date, now_datetime
 
+from face_attendance import jobs as job_helpers
+
 MAX_DELIVERIES_PER_RUN = 100
+CLAIM_CHUNK_SIZE = 200
+TIME_BUDGET_SECONDS = 50
+MAXIMUM_BATCH_SIZE = 100
 REQUEST_TIMEOUT_SECONDS = (5, 20)
 
 
@@ -47,91 +51,183 @@ def create_deliveries(doc, method=None):
         }).insert(ignore_permissions=True)
 
 
+def _claim_chunk():
+    pending = frappe.db.sql(
+        """select name from `tabAttendance Delivery`
+           where status in ('Pending', 'Retry') and next_attempt_at <= %s
+           order by next_attempt_at asc
+           limit %s""",
+        (now_datetime(), CLAIM_CHUNK_SIZE),
+        as_dict=True,
+    )
+    names = [row.name for row in pending]
+    if not names:
+        return []
+    claim_time = now_datetime()
+    placeholders = ", ".join(["%s"] * len(names))
+    frappe.db.sql(
+        f"""update `tabAttendance Delivery`
+            set status = 'Processing', modified = %s
+            where name in ({placeholders}) and status in ('Pending', 'Retry')""",
+        (claim_time, *names),
+    )
+    claimed = frappe.db.sql(
+        f"""select name, destination from `tabAttendance Delivery`
+            where name in ({placeholders}) and status = 'Processing' and modified = %s""",
+        (*names, claim_time),
+        as_dict=True,
+    )
+    return claimed
+
+
 def process_due_deliveries():
     _recover_stalled_deliveries()
-    names = frappe.get_all(
-        "Attendance Delivery",
-        filters={
-            "status": ["in", ["Pending", "Retry"]],
-            "next_attempt_at": ["<=", now_datetime()],
-        },
-        order_by="next_attempt_at asc",
-        pluck="name",
-        limit_page_length=MAX_DELIVERIES_PER_RUN,
-    )
-    for name in names:
-        frappe.enqueue(
-            "face_attendance.integrations.webhook.deliver",
-            queue="short",
-            delivery_name=name,
-            enqueue_after_commit=True,
-        )
+
+    def step():
+        claimed = _claim_chunk()
+        if not claimed:
+            return 0
+        by_destination = {}
+        for row in claimed:
+            by_destination.setdefault(row.destination, []).append(row.name)
+        for destination, names in by_destination.items():
+            for chunk in job_helpers.claim_chunks(names, MAXIMUM_BATCH_SIZE):
+                frappe.enqueue(
+                    "face_attendance.integrations.webhook.deliver_chunk",
+                    queue="short",
+                    destination_name=destination,
+                    delivery_names=chunk,
+                    enqueue_after_commit=True,
+                )
+        return len(claimed)
+
+    return job_helpers.time_boxed(TIME_BUDGET_SECONDS, step)
 
 
-def deliver(delivery_name):
-    claim = frappe.db.sql(
-        """select name from `tabAttendance Delivery`
-        where name = %s and status in ('Pending', 'Retry') for update""",
-        (delivery_name,),
-    )
-    if not claim:
+def deliver_chunk(destination_name, delivery_names):
+    if not delivery_names:
         return
-    frappe.db.set_value("Attendance Delivery", delivery_name, "status", "Processing", update_modified=True)
-    frappe.db.commit()
-
-    delivery = frappe.get_doc("Attendance Delivery", delivery_name)
-    destination = frappe.get_doc("Integration Destination", delivery.destination)
+    destination = frappe.get_doc("Integration Destination", destination_name)
     if not destination.enabled:
-        _finish(delivery, "Failed", error="destination_disabled")
+        for delivery in _deliveries(delivery_names):
+            _finish(delivery, "Failed", error="destination_disabled")
         return
     try:
         validate_public_https_url(destination.endpoint_url)
-        body = _payload(delivery.event)
+    except (OSError, ValueError) as error:
+        for delivery in _deliveries(delivery_names):
+            _retry(delivery, str(error))
+        return
+
+    batch_size = max(1, min(int(destination.batch_size or 1), MAXIMUM_BATCH_SIZE))
+    deliveries = _deliveries(delivery_names)
+    payloads = _payload_rows([delivery.event for delivery in deliveries])
+    for start in range(0, len(deliveries), batch_size):
+        chunk = deliveries[start : start + batch_size]
+        rows = [payloads[delivery.event] for delivery in chunk if delivery.event in payloads]
+        if len(rows) != len(chunk):
+            missing = [delivery.name for delivery in chunk if delivery.event not in payloads]
+            for delivery_name in missing:
+                _finish(_delivery_by_name(delivery_name), "Failed", error="event_missing")
+            chunk = [delivery for delivery in chunk if delivery.event in payloads]
+            if not chunk:
+                continue
+        body = job_helpers.build_batch_payload(rows, 1)
         timestamp = str(int(time.time()))
         secret = destination.get_password("signing_secret").encode()
         signature = hmac.new(secret, timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
-        response = requests.post(
-            destination.endpoint_url,
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "X-Face-Attendance-Timestamp": timestamp,
-                "X-Face-Attendance-Signature": f"sha256={signature}",
-                "Idempotency-Key": delivery.event,
-            },
-            timeout=REQUEST_TIMEOUT_SECONDS,
-            allow_redirects=False,
+        idempotency_key = (
+            chunk[0].event if len(chunk) == 1 else job_helpers.idempotency_key_for_batch(rows)
         )
-        if 200 <= response.status_code < 300:
-            _finish(delivery, "Delivered", response_status=response.status_code)
-        elif response.status_code == 429 or response.status_code >= 500:
-            _retry(delivery, f"HTTP {response.status_code}", response.status_code)
-        else:
-            _finish(delivery, "Failed", f"HTTP {response.status_code}", response.status_code)
-    except (requests.RequestException, OSError, ValueError) as error:
-        _retry(delivery, str(error))
+        try:
+            response = requests.post(
+                destination.endpoint_url,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Face-Attendance-Timestamp": timestamp,
+                    "X-Face-Attendance-Signature": f"sha256={signature}",
+                    "Idempotency-Key": idempotency_key,
+                },
+                timeout=REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False,
+            )
+            if 200 <= response.status_code < 300:
+                for delivery in chunk:
+                    _finish(delivery, "Delivered", response_status=response.status_code)
+            elif response.status_code == 429 or response.status_code >= 500:
+                for delivery in chunk:
+                    _retry(delivery, f"HTTP {response.status_code}", response.status_code)
+            else:
+                for delivery in chunk:
+                    _finish(
+                        delivery,
+                        "Failed",
+                        f"HTTP {response.status_code}",
+                        response.status_code,
+                    )
+        except (requests.RequestException, OSError, ValueError) as error:
+            for delivery in chunk:
+                _retry(delivery, str(error))
+
+
+def _deliveries(names):
+    placeholders = ", ".join(["%s"] * len(names))
+    return frappe.db.sql(
+        f"""select name, event, destination, attempts from `tabAttendance Delivery`
+            where name in ({placeholders}) and status = 'Processing'""",
+        tuple(names),
+        as_dict=True,
+    )
+
+
+def _delivery_by_name(name):
+    return frappe.db.get_value(
+        "Attendance Delivery", name, ["name", "event", "destination", "attempts"], as_dict=True
+    )
+
+
+def deliver(delivery_name):
+    destination = frappe.db.get_value("Attendance Delivery", delivery_name, "destination")
+    return deliver_chunk(destination, [delivery_name])
 
 
 def _payload(event_name):
-    event = frappe.get_doc("Face Attendance Event", event_name)
-    person_id = frappe.db.get_value("Employee", event.employee, "biometric_person_id")
-    return json.dumps(
-        {
-            "schema_version": 1,
-            "event_id": event.event_id,
-            "person_id": person_id,
-            "employee_id": event.employee,
-            "device_id": event.device,
-            "branch_id": event.branch_id,
-            "gate_id": event.gate_id,
-            "event_type": event.event_type,
-            "captured_at": event.captured_at_iso,
-            "received_at": str(event.received_at),
-            "timestamp_confidence": event.timestamp_confidence,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode()
+    rows = _payload_rows([event_name])
+    row = rows.get(event_name)
+    return job_helpers.build_batch_payload([row], 1) if row else b"{}"
+
+
+def _payload_rows(event_names):
+    if not event_names:
+        return {}
+    placeholders = ", ".join(["%s"] * len(event_names))
+    rows = frappe.db.sql(
+        f"""select e.name, e.event_id, emp.biometric_person_id,
+                   e.employee as employee_id, e.device as device_id,
+                   e.branch_id, e.gate_id, e.event_type, e.captured_at_iso,
+                   e.received_at, e.timestamp_confidence
+            from `tabFace Attendance Event` e
+            left join `tabEmployee` emp on emp.name = e.employee
+            where e.name in ({placeholders})""",
+        tuple(event_names),
+        as_dict=True,
+    )
+    result = {}
+    for row in rows:
+        result[row.name] = {
+            "event_id": row.event_id,
+            "person_id": row.biometric_person_id,
+            "employee_id": row.employee_id,
+            "device_id": row.device_id,
+            "branch_id": row.branch_id,
+            "gate_id": row.gate_id,
+            "event_type": row.event_type,
+            "captured_at": row.captured_at_iso,
+            "received_at": str(row.received_at),
+            "timestamp_confidence": row.timestamp_confidence,
+        }
+    return result
 
 
 def _retry(delivery, error, response_status=None):

@@ -1,0 +1,3 @@
+[post_model_sync]
+face_attendance.patches.v0_2.add_scale_indexes
+face_attendance.patches.v0_2.backfill_roster_versions

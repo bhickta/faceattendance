@@ -26,6 +26,8 @@
     {"fieldname": "model_version", "label": "Model Version", "fieldtype": "Data", "reqd": 1},
     {"fieldname": "template_version", "label": "Template Version", "fieldtype": "Data", "reqd": 1},
     {"fieldname": "roster_version", "label": "Roster Version", "fieldtype": "Data", "reqd": 1},
+    {"fieldname": "runner_up_score", "label": "Runner-up Score", "fieldtype": "Float", "read_only": 1},
+    {"fieldname": "margin", "label": "Match Margin", "fieldtype": "Float", "read_only": 1},
     {"fieldname": "disposition", "label": "Disposition", "fieldtype": "Select", "options": "Accepted\nQuarantined\nRejected", "reqd": 1},
     {"fieldname": "disposition_reason", "label": "Disposition Reason", "fieldtype": "Small Text"},
     {"fieldname": "employee_checkin", "label": "Employee Checkin", "fieldtype": "Link", "options": "Employee Checkin", "read_only": 1}

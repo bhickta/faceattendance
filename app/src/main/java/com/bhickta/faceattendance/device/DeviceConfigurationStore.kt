@@ -22,6 +22,9 @@ data class DeviceConfiguration(
     val serverTimeEpochMillis: Long,
     val elapsedAtServerTimeMillis: Long,
     val authorizationExpiresAtEpochMillis: Long,
+    val recognitionThreshold: Double? = null,
+    val recognitionMargin: Double? = null,
+    val recognitionLivenessThreshold: Double? = null,
 )
 
 class DeviceConfigurationStore(context: Context) {
@@ -50,13 +53,19 @@ class DeviceConfigurationStore(context: Context) {
                     "authorization_expires_at_epoch_millis",
                     -1,
                 ).also { require(it >= 0) },
+                recognitionThreshold = preferences.getString("recognition_threshold", null)?.toDoubleOrNull(),
+                recognitionMargin = preferences.getString("recognition_margin", null)?.toDoubleOrNull(),
+                recognitionLivenessThreshold = preferences.getString(
+                    "recognition_liveness_threshold",
+                    null,
+                )?.toDoubleOrNull(),
             )
         }.getOrNull()
     }
 
     fun save(configuration: DeviceConfiguration) {
         require(configuration.baseUrl.startsWith("https://")) { "Only HTTPS endpoints are supported" }
-        preferences.edit()
+        val editor = preferences.edit()
             .putString("base_url", configuration.baseUrl.trimEnd('/'))
             .putString("api_key", encrypt(configuration.apiKey))
             .putString("api_secret", encrypt(configuration.apiSecret))
@@ -68,7 +77,12 @@ class DeviceConfigurationStore(context: Context) {
             .putLong("server_time_epoch_millis", configuration.serverTimeEpochMillis)
             .putLong("elapsed_at_server_time_millis", configuration.elapsedAtServerTimeMillis)
             .putLong("authorization_expires_at_epoch_millis", configuration.authorizationExpiresAtEpochMillis)
-            .apply()
+        configuration.recognitionThreshold?.let { editor.putString("recognition_threshold", it.toString()) }
+        configuration.recognitionMargin?.let { editor.putString("recognition_margin", it.toString()) }
+        configuration.recognitionLivenessThreshold?.let {
+            editor.putString("recognition_liveness_threshold", it.toString())
+        }
+        editor.apply()
     }
 
     private fun encrypt(value: String): String {

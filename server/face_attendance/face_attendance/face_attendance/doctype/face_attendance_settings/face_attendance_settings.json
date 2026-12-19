@@ -24,6 +24,41 @@
       "label": "Allow Employees to Self-Register from the Portal",
       "fieldtype": "Check",
       "default": "0"
+    },
+    {
+      "fieldname": "max_roster_size",
+      "label": "Maximum Roster Size per Kiosk",
+      "fieldtype": "Int",
+      "default": "5000",
+      "reqd": 1
+    },
+    {
+      "fieldname": "duplicate_similarity_threshold",
+      "label": "Duplicate Similarity Threshold",
+      "fieldtype": "Float",
+      "default": "0.72",
+      "description": "Enrollment is blocked at or above this cosine similarity (default 0.72)."
+    },
+    {
+      "fieldname": "duplicate_review_floor",
+      "label": "Duplicate Review Floor",
+      "fieldtype": "Float",
+      "default": "0.60",
+      "description": "Similarity in [floor, threshold) is flagged as a possible duplicate for HR review."
+    },
+    {
+      "fieldname": "recognition_bands",
+      "label": "Recognition Bands",
+      "fieldtype": "Table",
+      "options": "Recognition Band",
+      "description": "Optional per-roster-size thresholds; empty uses compiled defaults (0.72 / 0.08 / 0.85)."
+    },
+    {
+      "fieldname": "review_margin_below",
+      "label": "Review Match Margin Below",
+      "fieldtype": "Float",
+      "default": "0",
+      "description": "When > 0, accepted punches with match margin below this value are quarantined as low_confidence. Default 0 disables the band."
     }
   ],
   "permissions": [

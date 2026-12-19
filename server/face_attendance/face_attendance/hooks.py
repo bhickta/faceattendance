@@ -19,18 +19,29 @@ after_install = "face_attendance.setup.install.after_install"
 after_migrate = "face_attendance.setup.install.after_migrate"
 
 scheduler_events = {
-    "cron": {"*/5 * * * *": ["face_attendance.integrations.webhook.process_due_deliveries"]},
-    "hourly": ["face_attendance.tasks.reconcile_pending_checkins"],
+    "cron": {
+        "* * * * *": [
+            "face_attendance.tasks.reconcile_pending_checkins",
+            "face_attendance.integrations.webhook.process_due_deliveries",
+        ],
+    },
+    "hourly": ["face_attendance.tasks.purge_expired_events"],
     "daily": [
         "face_attendance.tasks.expire_provisioning_tokens",
-        "face_attendance.tasks.purge_expired_events",
+        "face_attendance.tasks.verify_roster_versions",
+        "face_attendance.tasks.prune_rejected_sequences",
     ],
 }
 
 doc_events = {
     "Face Attendance Event": {
-        "after_insert": "face_attendance.integrations.webhook.create_deliveries",
         "before_cancel": "face_attendance.immutability.reject_mutation",
         "on_trash": "face_attendance.immutability.reject_mutation",
+    },
+    "Employee": {
+        "on_update": (
+            "face_attendance.face_attendance.doctype.biometric_template."
+            "biometric_template.on_employee_update"
+        ),
     },
 }

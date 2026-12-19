@@ -31,6 +31,8 @@ data class AttendanceEventEntity(
     val modelVersion: String,
     val templateVersion: String,
     val rosterVersion: String,
+    val runnerUpScore: Double? = null,
+    val margin: Double? = null,
     val syncState: String = SyncState.PENDING.name,
     val syncAttempts: Int = 0,
     val lastSyncAttemptAtEpochMillis: Long? = null,

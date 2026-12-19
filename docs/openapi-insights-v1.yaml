@@ -1,0 +1,68 @@
+openapi: 3.1.0
+info:
+  title: Face Attendance Insights API
+  version: 1.0.0
+  description: Role-checked read-only integration endpoints (System Manager or HR Manager).
+servers:
+  - url: /api/method/face_attendance.api.insights
+paths:
+  /attendance_events:
+    get:
+      summary: Raw attendance events
+      description: |
+        Keyset pagination with opaque signed cursor `(captured_at, name)`. Offset `page` remains
+        supported up to 10,000 rows; use cursor beyond that. Date windows are capped at 92 days.
+      parameters:
+        - {name: from_date, in: query, schema: {type: string, format: date}}
+        - {name: to_date, in: query, schema: {type: string, format: date}}
+        - {name: branch, in: query, schema: {type: string}}
+        - {name: disposition, in: query, schema: {type: string}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: page_size, in: query, schema: {type: integer, minimum: 1, maximum: 1000, default: 100}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        "200":
+          description: One page of events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  from_date: {type: string}
+                  to_date: {type: string}
+                  page: {type: integer}
+                  page_size: {type: integer}
+                  has_more: {type: boolean}
+                  next_cursor: {type: [string, "null"]}
+                  rows:
+                    type: array
+                    items: {type: object}
+  /attendance_summary:
+    get:
+      summary: Per-employee, per-day attendance summary
+      description: Date windows are capped at 92 days. `total` is null when more pages exist.
+      parameters:
+        - {name: from_date, in: query, schema: {type: string, format: date}}
+        - {name: to_date, in: query, schema: {type: string, format: date}}
+        - {name: branch, in: query, schema: {type: string}}
+        - {name: employee, in: query, schema: {type: string}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: page_size, in: query, schema: {type: integer, minimum: 1, maximum: 1000, default: 100}}
+      responses:
+        "200":
+          description: Summary page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  source: {type: string}
+                  from_date: {type: string}
+                  to_date: {type: string}
+                  page: {type: integer}
+                  page_size: {type: integer}
+                  has_more: {type: boolean}
+                  total: {type: [integer, "null"]}
+                  rows:
+                    type: array
+                    items: {type: object}

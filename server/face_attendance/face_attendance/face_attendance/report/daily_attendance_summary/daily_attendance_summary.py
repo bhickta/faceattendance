@@ -2,6 +2,10 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, getdate
 
+from face_attendance import paging as paging_helpers
+
+MAXIMUM_WINDOW_DAYS = 92
+
 
 def execute(filters=None):
     filters = filters or {}
@@ -24,6 +28,10 @@ def execute(filters=None):
     to_date = getdate(filters.get("to_date")) if filters.get("to_date") else None
     if not from_date or not to_date:
         return columns, []
+    try:
+        paging_helpers.validate_window(from_date, to_date, MAXIMUM_WINDOW_DAYS)
+    except ValueError as error:
+        frappe.throw(_(str(error)))
 
     conditions = ["ec.time >= %(from_date)s", "ec.time < %(to_date)s"]
     params = {"from_date": from_date, "to_date": add_days(to_date, 1)}

@@ -10,11 +10,18 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import frappe
+import numpy as np
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from frappe import _
 from frappe.utils import add_to_date, get_system_timezone, now_datetime, today
+
+from face_attendance import embedding_cache as embedding_cache_helpers
+from face_attendance import ingest as ingest_helpers
+from face_attendance import recognition as recognition_helpers
+from face_attendance import roster as roster_helpers
+from face_attendance.embedding_index import EmbeddingIndex
 
 MAX_BATCH_SIZE = 100
 MAXIMUM_ENROLLMENT_PHOTOS = 10
@@ -152,6 +159,17 @@ def _profile_picture_images(employee_doc):
     return [frappe.get_doc("File", file_name).get_content()]
 
 
+def _duplicate_settings():
+    threshold = frappe.db.get_single_value(
+        "Face Attendance Settings", "duplicate_similarity_threshold"
+    )
+    floor = frappe.db.get_single_value("Face Attendance Settings", "duplicate_review_floor")
+    return (
+        float(threshold) if threshold is not None else DUPLICATE_SIMILARITY_THRESHOLD,
+        float(floor) if floor is not None else 0.60,
+    )
+
+
 def _register_face(employee_doc, images, branches):
     vision = _load_vision()
     if not employee_doc.biometric_person_id:
@@ -162,61 +180,75 @@ def _register_face(employee_doc, images, branches):
         frappe.throw(_("Provide at most {0} photographs").format(MAXIMUM_ENROLLMENT_PHOTOS))
 
     result = vision.build_template(images)
-    embedding = vision.decode_embedding(result["embedding"])
-
-    for candidate in frappe.get_all(
-        "Biometric Template",
-        filters={
-            "enabled": 1,
-            "model_version": vision.MODEL_VERSION,
-            "employee": ["!=", employee_doc.name],
-        },
-        fields=["employee", "embedding"],
-        limit_page_length=100000,
-    ):
-        try:
-            existing_values = vision.decode_embedding(candidate.embedding)
-        except (TypeError, ValueError):
-            continue
-        if vision.cosine_similarity(embedding, existing_values) >= DUPLICATE_SIMILARITY_THRESHOLD:
-            frappe.throw(
-                _("Face appears to be enrolled already for employee {0}").format(candidate.employee)
-            )
-
+    probe = np.asarray(vision.decode_embedding(result["embedding"]), dtype=np.float32)
+    threshold, review_floor = _duplicate_settings()
     allowed = [branch for branch in (_ensure_branch(name) for name in branches) if branch]
 
-    existing = frappe.db.get_value(
-        "Biometric Template",
-        {"employee": employee_doc.name, "model_version": vision.MODEL_VERSION},
-        "name",
-    )
-    template = frappe.get_doc("Biometric Template", existing) if existing else frappe.new_doc(
-        "Biometric Template"
-    )
-    template.employee = employee_doc.name
-    template.enabled = 1
-    template.branch_id = ""
-    template.model_version = vision.MODEL_VERSION
-    template.template_version = result["template_version"]
-    template.embedding = result["embedding"]
-    template.consent_recorded_at = now_datetime()
-    template.set("allowed_branches", [])
-    for branch in allowed:
-        template.append("allowed_branches", {"branch": branch})
-    template.save(ignore_permissions=True)
+    possible_duplicate = None
+    with embedding_cache_helpers.enrollment_lock() as acquired:
+        if not acquired:
+            frappe.throw(_("Enrollment is busy. Please try again in a moment."))
+        index = embedding_cache_helpers.get_index(vision.MODEL_VERSION)
+        decision = embedding_cache_helpers.decide_duplicate(
+            index,
+            probe,
+            threshold,
+            review_floor,
+            exclude_id=employee_doc.name,
+        )
+        if decision["status"] == "block":
+            frappe.throw(
+                _("Face appears to be enrolled already for employee {0} (similarity {1})").format(
+                    decision["closest_employee"], decision["score"]
+                )
+            )
+        if decision["status"] == "review":
+            possible_duplicate = decision
+            frappe.logger("face_attendance").warning(
+                "Possible duplicate enrollment for %s: closest %s score %.3f",
+                employee_doc.name,
+                decision["closest_employee"],
+                decision["score"],
+            )
 
-    device_filters = {"enabled": 1}
+        existing = frappe.db.get_value(
+            "Biometric Template",
+            {"employee": employee_doc.name, "model_version": vision.MODEL_VERSION},
+            "name",
+        )
+        template = frappe.get_doc("Biometric Template", existing) if existing else frappe.new_doc(
+            "Biometric Template"
+        )
+        template.employee = employee_doc.name
+        template.enabled = 1
+        template.branch_id = ""
+        template.model_version = vision.MODEL_VERSION
+        template.template_version = result["template_version"]
+        template.embedding = result["embedding"]
+        template.consent_recorded_at = now_datetime()
+        template.all_branches = 0
+        template.set("allowed_branches", [])
+        for branch in allowed:
+            template.append("allowed_branches", {"branch": branch})
+        template.save(ignore_permissions=True)
+
+    device_count = 0
     if allowed:
-        device_filters["branch_id"] = ["in", allowed]
-    return {
+        device_count = frappe.db.count(
+            "Attendance Device", {"enabled": 1, "branch_id": ["in", allowed]}
+        )
+    response = {
         "employee": employee_doc.name,
         "employee_name": employee_doc.employee_name,
         "model_version": vision.MODEL_VERSION,
         "template_version": result["template_version"],
         "samples": result["samples"],
         "branches": allowed,
-        "device_count": frappe.db.count("Attendance Device", device_filters),
+        "device_count": device_count,
     }
+    if possible_duplicate:
+        response["possible_duplicate"] = possible_duplicate
+    return response
 
 
 @frappe.whitelist(methods=["POST"])
@@ -337,6 +369,7 @@ def activate_device():
         "gate_id": device.gate_id,
         "direction_mode": device.direction_mode,
         "assignment_version": device.assignment_version,
+        "recognition_config": _recognition_config_for_branch(device.branch_id),
         **_lease(),
     }
 
@@ -346,7 +379,12 @@ def sync_state():
     raw_body = frappe.request.get_data(cache=True)
     payload = _parse_payload(raw_body)
     device = _authenticated_device(payload.get("device_id"))
-    _verify_signature(device.public_key, raw_body, frappe.get_request_header("X-Device-Signature"))
+    _verify_signature(
+        device.public_key,
+        raw_body,
+        frappe.get_request_header("X-Device-Signature"),
+        device.name,
+    )
     _touch_device(device, payload)
     return {
         "device_id": device.device_id,
@@ -354,8 +392,46 @@ def sync_state():
         "gate_id": device.gate_id,
         "direction_mode": device.direction_mode,
         "assignment_version": device.assignment_version,
+        "recognition_config": _recognition_config_for_branch(device.branch_id),
         **_lease(),
     }
+
+
+def _visible_roster_count(branch):
+    return frappe.db.sql(
+        """select count(*)
+           from `tabBiometric Template` bt
+           inner join `tabEmployee` e on e.name = bt.employee
+           where bt.enabled = 1 and bt.model_version = %(model_version)s
+             and coalesce(e.biometric_person_id, '') != ''
+             and (
+                   coalesce(bt.all_branches, 0) = 1
+                   or exists (
+                       select 1 from `tabAllowed Branch` ab
+                       where ab.parent = bt.name and ab.branch = %(branch)s
+                   )
+             )""",
+        {"model_version": BIOMETRIC_MODEL_VERSION, "branch": branch},
+    )[0][0]
+
+
+def _recognition_config_for_branch(branch):
+    roster_size = _visible_roster_count(branch)
+    bands = []
+    try:
+        settings = frappe.get_single("Face Attendance Settings")
+        for row in settings.get("recognition_bands") or []:
+            bands.append(
+                {
+                    "max_roster": row.get("max_roster"),
+                    "threshold": row.get("threshold"),
+                    "margin": row.get("margin"),
+                    "liveness": row.get("liveness"),
+                }
+            )
+    except Exception:
+        bands = []
+    return recognition_helpers.config_for_roster_size(roster_size, bands)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -363,50 +439,229 @@ def sync_roster():
     raw_body = frappe.request.get_data(cache=True)
     payload = _parse_payload(raw_body)
     device = _authenticated_device(payload.get("device_id"))
-    _verify_signature(device.public_key, raw_body, frappe.get_request_header("X-Device-Signature"))
-    rows = frappe.db.sql(
-        """select bt.name, bt.modified, bt.template_version, bt.embedding,
-                  e.biometric_person_id, e.employee_name
-           from `tabBiometric Template` bt
-           inner join `tabEmployee` e on e.name = bt.employee
-            where bt.enabled = 1 and bt.model_version = %s
-              and coalesce(e.biometric_person_id, '') != ''
-              and (
-                not exists (select 1 from `tabAllowed Branch` ab where ab.parent = bt.name)
-                or exists (
-                  select 1 from `tabAllowed Branch` ab
-                  where ab.parent = bt.name and ab.branch = %s
-                )
-              )
-            order by bt.name""",
-        (BIOMETRIC_MODEL_VERSION, device.branch_id),
-        as_dict=True,
+    _verify_signature(
+        device.public_key,
+        raw_body,
+        frappe.get_request_header("X-Device-Signature"),
+        device.name,
     )
-    version_material = "\n".join(
-        f"{row.name}|{row.modified}|{row.template_version}|{row.biometric_person_id}|{row.employee_name}"
-        for row in rows
+    branch = device.branch_id
+    branch_version, global_version = _roster_versions(branch)
+    server_version = roster_helpers.combine_version(branch_version, global_version)
+    v2 = (
+        bool(payload.get("supports_delta"))
+        or payload.get("roster_mode") == "v2"
+        or payload.get("cursor") is not None
     )
-    roster_version = hashlib.sha256(
-        f"{BIOMETRIC_MODEL_VERSION}\n{version_material}".encode()
-    ).hexdigest()
+    kiosk_version = payload.get("roster_version")
+
+    if v2 and payload.get("cursor") is not None:
+        mode = "full"
+    else:
+        branch_floor = _roster_log_floor(branch, branch_version)
+        global_floor = _roster_log_floor(roster_helpers.GLOBAL_BRANCH, global_version)
+        mode, server_version = roster_helpers.select_roster_mode(
+            kiosk_version,
+            branch_version,
+            global_version,
+            branch_floor,
+            global_floor,
+        )
+
+    if mode == "unchanged":
+        response = {
+            "changed": False,
+            "mode": "unchanged",
+            "roster_version": server_version,
+            "model_version": BIOMETRIC_MODEL_VERSION,
+            **_lease(),
+        }
+        _touch_device(device, payload)
+        return response
+
+    warning = _roster_cap_warning(branch)
+    if not v2:
+        # Old kiosk app versions: single full response capped at max_roster_size.
+        rows = _roster_rows(branch, cursor=None, limit=_roster_max_size())
+        response = {
+            "changed": True,
+            "roster_version": server_version,
+            "model_version": BIOMETRIC_MODEL_VERSION,
+            "templates": [_roster_template(row) for row in rows],
+            **_lease(),
+        }
+        if warning:
+            response["warning"] = warning
+        _touch_device(device, payload)
+        return response
+
+    if mode == "delta":
+        response = _roster_delta_response(
+            branch,
+            kiosk_version,
+            server_version,
+            payload.get("cursor"),
+        )
+        if warning:
+            response["warning"] = warning
+        _touch_device(device, payload)
+        return response
+
+    page_size = roster_helpers.clamp_page_size(payload.get("page_size"))
+    cursor = payload.get("cursor")
+    rows = _roster_rows(branch, cursor=cursor, limit=page_size + 1)
+    page, next_cursor = roster_helpers.page_slice(rows, page_size)
     response = {
-        "changed": payload.get("roster_version") != roster_version,
-        "roster_version": roster_version,
+        "changed": True,
+        "mode": "full",
+        "roster_version": server_version,
         "model_version": BIOMETRIC_MODEL_VERSION,
+        "templates": [_roster_template(row) for row in page],
+        "next_cursor": next_cursor,
+        "page_size": page_size,
         **_lease(),
     }
-    if response["changed"]:
-        response["templates"] = [
-            {
-                "person_id": row.biometric_person_id,
-                "display_name": row.employee_name,
-                "template_version": row.template_version,
-                "embedding": row.embedding,
-            }
-            for row in rows
-        ]
+    if warning:
+        response["warning"] = warning
     _touch_device(device, payload)
     return response
+
+
+def _roster_max_size():
+    value = frappe.db.get_single_value("Face Attendance Settings", "max_roster_size")
+    try:
+        return max(1, int(value or 5000))
+    except (TypeError, ValueError):
+        return 5000
+
+
+def _roster_cap_warning(branch):
+    count = frappe.db.sql(
+        """select count(*)
+           from `tabBiometric Template` bt
+           inner join `tabEmployee` e on e.name = bt.employee
+           where bt.enabled = 1 and bt.model_version = %(model_version)s
+             and coalesce(e.biometric_person_id, '') != ''
+             and (
+                   coalesce(bt.all_branches, 0) = 1
+                   or exists (
+                       select 1 from `tabAllowed Branch` ab
+                       where ab.parent = bt.name and ab.branch = %(branch)s
+                   )
+             )""",
+        {"model_version": BIOMETRIC_MODEL_VERSION, "branch": branch},
+    )[0][0]
+    cap = _roster_max_size()
+    if count > cap:
+        return f"roster size {count} exceeds max_roster_size {cap}"
+    return None
+
+
+def _roster_versions(branch):
+    rows = frappe.db.sql(
+        """select branch, version from `tabRoster Version`
+           where branch in (%s, %s)""",
+        (branch, roster_helpers.GLOBAL_BRANCH),
+        as_dict=True,
+    )
+    found = {row.branch: int(row.version or 0) for row in rows}
+    return found.get(branch, 0), found.get(roster_helpers.GLOBAL_BRANCH, 0)
+
+
+def _roster_log_floor(branch, current_version):
+    cutoff = now_datetime() - timedelta(days=roster_helpers.LOG_RETENTION_DAYS)
+    minimum = frappe.db.sql(
+        """select min(version) from `tabRoster Change`
+           where branch = %s and creation >= %s""",
+        (branch, cutoff),
+    )[0][0]
+    if minimum is None:
+        return int(current_version or 0)
+    return max(0, int(minimum) - 1)
+
+
+def _roster_rows(branch, cursor=None, person_ids=None, limit=500):
+    conditions = [
+        "bt.enabled = 1",
+        "bt.model_version = %(model_version)s",
+        "coalesce(e.biometric_person_id, '') != ''",
+        """(coalesce(bt.all_branches, 0) = 1
+            or exists (
+                select 1 from `tabAllowed Branch` ab
+                where ab.parent = bt.name and ab.branch = %(branch)s
+            ))""",
+    ]
+    params = {"model_version": BIOMETRIC_MODEL_VERSION, "branch": branch}
+    if cursor:
+        conditions.append("bt.name > %(cursor)s")
+        params["cursor"] = cursor
+    if person_ids is not None:
+        if not person_ids:
+            return []
+        placeholders = ", ".join(f"%(person_{index})s" for index in range(len(person_ids)))
+        conditions.append(f"e.biometric_person_id in ({placeholders})")
+        for index, person_id in enumerate(person_ids):
+            params[f"person_{index}"] = person_id
+    where = " and ".join(conditions)
+    return frappe.db.sql(
+        f"""select bt.name, bt.modified, bt.template_version, bt.embedding,
+                   e.biometric_person_id, e.employee_name
+            from `tabBiometric Template` bt
+            inner join `tabEmployee` e on e.name = bt.employee
+            where {where}
+            order by bt.name asc
+            limit {int(limit)}""",
+        params,
+        as_dict=True,
+    )
+
+
+def _roster_template(row):
+    return {
+        "person_id": row.biometric_person_id,
+        "display_name": row.employee_name,
+        "template_version": row.template_version,
+        "embedding": row.embedding,
+    }
+
+
+def _roster_delta_response(branch, kiosk_version, server_version, cursor):
+    parsed = roster_helpers.parse_version(kiosk_version) or (0, 0)
+    kiosk_branch, kiosk_global = parsed
+    cutoff = now_datetime() - timedelta(days=roster_helpers.LOG_RETENTION_DAYS)
+    changes = frappe.db.sql(
+        """select person_id, action, version, branch, creation from `tabRoster Change`
+           where creation >= %s
+             and (
+                 (branch = %s and version > %s)
+                 or (branch = %s and version > %s)
+             )
+           order by version asc, creation asc""",
+        (
+            cutoff,
+            branch,
+            kiosk_branch,
+            roster_helpers.GLOBAL_BRANCH,
+            kiosk_global,
+        ),
+        as_dict=True,
+    )
+    actions = roster_helpers.latest_actions(changes)
+    removed = sorted(person for person, action in actions.items() if action == "Remove")
+    upsert_ids = sorted(person for person, action in actions.items() if action != "Remove")
+    upsert_rows = _roster_rows(branch, person_ids=upsert_ids, limit=max(1, len(upsert_ids)))
+    found = {row.biometric_person_id for row in upsert_rows}
+    removed = sorted(set(removed) | (set(upsert_ids) - found))
+    return {
+        "changed": True,
+        "mode": "delta",
+        "roster_version": server_version,
+        "model_version": BIOMETRIC_MODEL_VERSION,
+        "added_or_changed": [_roster_template(row) for row in upsert_rows],
+        "removed": removed,
+        "next_cursor": cursor,
+        **_lease(),
+    }
 
 
 
@@ -419,7 +674,12 @@ def submit_self_registration():
     raw_body = frappe.request.get_data(cache=True)
     payload = _parse_payload(raw_body)
     device = _authenticated_device(payload.get("device_id"))
-    _verify_signature(device.public_key, raw_body, frappe.get_request_header("X-Device-Signature"))
+    _verify_signature(
+        device.public_key,
+        raw_body,
+        frappe.get_request_header("X-Device-Signature"),
+        device.name,
+    )
 
     full_name = str(payload.get("full_name") or "").strip()
     if not 2 <= len(full_name) <= 140:
@@ -433,68 +693,71 @@ def submit_self_registration():
     captured_at = (
         _captured_at(payload["captured_at"]) if payload.get("captured_at") else now_datetime()
     )
+    probe = np.asarray(values, dtype=np.float32)
+    threshold, review_floor = _duplicate_settings()
 
-    for candidate in frappe.get_all(
-        "Biometric Template",
-        filters={"enabled": 1, "model_version": BIOMETRIC_MODEL_VERSION},
-        fields=["employee", "embedding"],
-        limit_page_length=100000,
-    ):
-        try:
-            _, _, candidate_values = _validated_embedding(candidate.embedding)
-        except frappe.ValidationError:
-            continue
-        similarity = sum(
-            left * right for left, right in zip(values, candidate_values, strict=True)
+    with embedding_cache_helpers.enrollment_lock() as acquired:
+        if not acquired:
+            frappe.throw(_("Enrollment is busy. Please try again in a moment."))
+        index = embedding_cache_helpers.get_index(BIOMETRIC_MODEL_VERSION)
+        decision = embedding_cache_helpers.decide_duplicate(
+            index, probe, threshold, review_floor
         )
-        if similarity >= DUPLICATE_SIMILARITY_THRESHOLD:
+        if decision["status"] == "block":
             return {
                 "status": "already_enrolled",
-                "employee": candidate.employee,
-                "employee_name": frappe.db.get_value("Employee", candidate.employee, "employee_name"),
+                "employee": decision["closest_employee"],
+                "employee_name": frappe.db.get_value(
+                    "Employee", decision["closest_employee"], "employee_name"
+                ),
             }
 
-    for candidate in frappe.get_all(
-        "Face Attendance Registration",
-        filters={"status": "Pending"},
-        fields=["name", "full_name", "embedding"],
-        limit_page_length=100000,
-    ):
-        if not candidate.embedding:
-            continue
-        try:
-            _, _, candidate_values = _validated_embedding(candidate.embedding)
-        except frappe.ValidationError:
-            continue
-        similarity = sum(
-            left * right for left, right in zip(values, candidate_values, strict=True)
+        pending_count = frappe.db.count("Face Attendance Registration", {"status": "Pending"})
+        if pending_count > 2000:
+            return {"status": "already_pending"}
+        pending_rows = frappe.get_all(
+            "Face Attendance Registration",
+            filters={"status": "Pending"},
+            fields=["name", "full_name", "embedding"],
+            limit_page_length=2000,
         )
-        if similarity >= DUPLICATE_SIMILARITY_THRESHOLD:
+        pending_index = EmbeddingIndex.build(
+            [
+                {"id": row.name, "embedding": row.embedding}
+                for row in pending_rows
+                if row.embedding
+            ]
+        )
+        pending_decision = embedding_cache_helpers.decide_duplicate(
+            pending_index, probe, threshold, review_floor
+        )
+        if pending_decision["status"] == "block":
+            names = {row.name: row.full_name for row in pending_rows}
             return {
                 "status": "pending_approval",
-                "registration": candidate.name,
-                "employee_name": candidate.full_name,
+                "registration": pending_decision["closest_employee"],
+                "employee_name": names.get(pending_decision["closest_employee"]),
             }
 
-    registration = frappe.get_doc({
-        "doctype": "Face Attendance Registration",
-        "full_name": full_name,
-        "phone": str(payload.get("phone") or "").strip()[:40],
-        "status": "Pending",
-        "requested_direction": "OUT" if str(payload.get("direction")).upper() == "OUT" else "IN",
-        "captured_at": captured_at,
-        "device": device.name,
-        "branch_id": device.branch_id,
-        "gate_id": device.gate_id,
-        "consent_recorded_at": now_datetime(),
-        "model_version": BIOMETRIC_MODEL_VERSION,
-        "template_version": hashlib.sha256(raw_embedding).hexdigest()[:16],
-        "sample_count": int(payload.get("sample_count") or 0),
-        "embedding": embedding,
-    }).insert(ignore_permissions=True)
-    temporary_employee = _create_temporary_employee(registration)
-    if temporary_employee:
-        registration.db_set("employee", temporary_employee)
+        registration = frappe.get_doc({
+            "doctype": "Face Attendance Registration",
+            "full_name": full_name,
+            "phone": str(payload.get("phone") or "").strip()[:40],
+            "status": "Pending",
+            "requested_direction": "OUT" if str(payload.get("direction")).upper() == "OUT" else "IN",
+            "captured_at": captured_at,
+            "device": device.name,
+            "branch_id": device.branch_id,
+            "gate_id": device.gate_id,
+            "consent_recorded_at": now_datetime(),
+            "model_version": BIOMETRIC_MODEL_VERSION,
+            "template_version": hashlib.sha256(raw_embedding).hexdigest()[:16],
+            "sample_count": int(payload.get("sample_count") or 0),
+            "embedding": embedding,
+        }).insert(ignore_permissions=True)
+        temporary_employee = _create_temporary_employee(registration)
+        if temporary_employee:
+            registration.db_set("employee", temporary_employee)
     _touch_device(device, payload)
     return {
         "status": "pending_approval",
@@ -553,7 +816,10 @@ def approve_registration(
     template.template_version = registration.template_version
     template.embedding = registration.embedding
     template.consent_recorded_at = registration.consent_recorded_at or now_datetime()
+    template.all_branches = 0
     template.set("allowed_branches", [])
+    if registration.branch_id:
+        template.append("allowed_branches", {"branch": registration.branch_id})
     template.save(ignore_permissions=True)
 
     if _managed_attendance() and registration.captured_at:
@@ -699,30 +965,299 @@ def submit_events():
     raw_body = frappe.request.get_data(cache=True)
     payload = _parse_payload(raw_body)
     device = _authenticated_device(payload.get("device_id"))
-    _verify_signature(device.public_key, raw_body, frappe.get_request_header("X-Device-Signature"))
+    _verify_signature(
+        device.public_key,
+        raw_body,
+        frappe.get_request_header("X-Device-Signature"),
+        device.name,
+    )
 
     events = payload.get("events")
     if not isinstance(events, list) or not 1 <= len(events) <= MAX_BATCH_SIZE:
         frappe.throw(_("events must contain between 1 and {0} items").format(MAX_BATCH_SIZE))
 
-    results = []
-    for event in events:
-        savepoint = f"attendance_event_{len(results)}"
-        frappe.db.savepoint(savepoint)
-        try:
-            results.append(_ingest_event(device, event))
-        except Exception:
-            frappe.db.rollback(save_point=savepoint)
-            frappe.log_error(frappe.get_traceback(), "Face Attendance event ingestion")
-            results.append({
-                "event_id": event.get("event_id") if isinstance(event, dict) else None,
-                "status": "rejected",
-                "reason": "invalid_event",
-            })
+    # Serialise concurrent uploads from one device to avoid duplicate sequences.
+    frappe.db.sql(
+        "select name from `tabAttendance Device` where name = %s for update",
+        (device.name,),
+    )
+    valid_dicts = [event for event in events if isinstance(event, dict)]
+    existing_hashes = _existing_payload_hashes(valid_dicts)
+    person_ids = sorted(
+        {str(event.get("person_id")) for event in valid_dicts if event.get("person_id")}
+    )
+    employees = _employee_map(person_ids)
+    requested_sequences = sorted(
+        {
+            _maybe_int(event.get("device_sequence"))
+            for event in valid_dicts
+            if _maybe_int(event.get("device_sequence")) is not None
+        }
+    )
+    used_sequences = _used_sequences(device.name, requested_sequences)
+    classified = ingest_helpers.classify_events(events, device, existing_hashes, used_sequences)
 
+    now = now_datetime()
+    results = []
+    event_rows = []
+    event_fields = [
+        "name",
+        "event_id",
+        "payload_hash",
+        "device",
+        "device_sequence",
+        "employee",
+        "branch_id",
+        "gate_id",
+        "assignment_version",
+        "event_type",
+        "captured_at",
+        "captured_at_iso",
+        "received_at",
+        "boot_id",
+        "captured_at_elapsed_ms",
+        "timezone_offset_minutes",
+        "timestamp_confidence",
+        "match_score",
+        "liveness_score",
+        "model_version",
+        "template_version",
+        "roster_version",
+        "runner_up_score",
+        "margin",
+        "disposition",
+        "disposition_reason",
+        "creation",
+        "modified",
+        "owner",
+        "modified_by",
+        "docstatus",
+        "idx",
+    ]
+    accepted_event_ids = []
+    rejected_sequences = []
+
+    def record_rejected(event, event_id, reason):
+        results.append({"event_id": event_id, "status": "rejected", "reason": reason})
+        if ingest_helpers.should_record_rejected_sequence(reason) and isinstance(event, dict):
+            sequence = _maybe_int(event.get("device_sequence"))
+            if sequence is not None and sequence > 0:
+                rejected_sequences.append((device.name, sequence, reason))
+
+    for event, action, reason in classified:
+        event_id = (
+            str(event.get("event_id"))
+            if isinstance(event, dict) and event.get("event_id")
+            else None
+        )
+        if action == "rejected":
+            record_rejected(event, event_id, reason)
+            continue
+        if action == "duplicate":
+            results.append({"event_id": event_id, "status": "duplicate"})
+            continue
+
+        employee = employees.get(str(event.get("person_id")))
+        if not employee:
+            record_rejected(event, event_id, "unknown_person")
+            continue
+        try:
+            captured_at = _captured_at(event["captured_at"])
+        except (TypeError, ValueError):
+            record_rejected(event, event_id, "bad_timestamp")
+            continue
+        disposition, disposition_reason = _disposition(device, event, captured_at)
+        payload_hash = hashlib.sha256(
+            json.dumps(event, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        event_rows.append(
+            (
+                event_id,
+                event_id,
+                payload_hash,
+                device.name,
+                int(event["device_sequence"]),
+                employee,
+                event["branch_id"],
+                event["gate_id"],
+                str(event["assignment_version"]),
+                event["event_type"],
+                captured_at,
+                event["captured_at"],
+                now,
+                event["boot_id"],
+                event.get("captured_at_elapsed_ms"),
+                event.get("timezone_offset_minutes"),
+                event["timestamp_confidence"],
+                float(event["match_score"]),
+                float(event["liveness_score"]),
+                event["model_version"],
+                event["template_version"],
+                event["roster_version"],
+                _optional_float(event.get("runner_up_score")),
+                _non_negative_float(event.get("margin")),
+                disposition,
+                disposition_reason,
+                now,
+                now,
+                frappe.session.user,
+                frappe.session.user,
+                0,
+                0,
+            )
+        )
+        if disposition == "Accepted":
+            accepted_event_ids.append(event_id)
+            results.append({"event_id": event_id, "status": "accepted", "reason": None})
+        else:
+            results.append(
+                {
+                    "event_id": event_id,
+                    "status": "quarantined",
+                    "reason": disposition_reason,
+                }
+            )
+
+    if event_rows:
+        _bulk_insert_events(event_fields, event_rows)
+    if rejected_sequences:
+        _insert_rejected_sequences(rejected_sequences, now)
+    if accepted_event_ids:
+        frappe.enqueue(
+            "face_attendance.ingest.process_followups",
+            event_ids=accepted_event_ids,
+            queue="default",
+            enqueue_after_commit=True,
+        )
     _advance_contiguous_sequence(device)
     _touch_device(device, payload)
     return {"results": results, **_lease()}
+
+
+def _maybe_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _optional_float(value):
+    if value is None or value == "":
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _non_negative_float(value):
+    parsed = _optional_float(value)
+    if parsed is None:
+        return None
+    return max(0.0, parsed)
+
+
+def _existing_payload_hashes(events):
+    ids = [str(event.get("event_id")) for event in events if event.get("event_id")]
+    if not ids:
+        return {}
+    placeholders = ", ".join(["%s"] * len(ids))
+    stored = {
+        row.name: row.payload_hash
+        for row in frappe.db.sql(
+            f"""select name, payload_hash from `tabFace Attendance Event`
+                where name in ({placeholders})""",
+            tuple(ids),
+            as_dict=True,
+        )
+    }
+    hashes = {}
+    for event in events:
+        event_id = str(event.get("event_id")) if event.get("event_id") else None
+        if event_id in stored:
+            incoming = hashlib.sha256(
+                json.dumps(event, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            hashes[event_id] = stored[event_id] == incoming
+    return hashes
+
+
+def _employee_map(person_ids):
+    if not person_ids:
+        return {}
+    placeholders = ", ".join(["%s"] * len(person_ids))
+    rows = frappe.db.sql(
+        f"""select name, biometric_person_id from `tabEmployee`
+            where biometric_person_id in ({placeholders})""",
+        tuple(person_ids),
+        as_dict=True,
+    )
+    return {str(row.biometric_person_id): row.name for row in rows}
+
+
+def _used_sequences(device_name, sequences):
+    if not sequences:
+        return set()
+    placeholders = ", ".join(["%s"] * len(sequences))
+    used = {
+        int(row[0])
+        for row in frappe.db.sql(
+            f"""select device_sequence from `tabFace Attendance Event`
+                where device = %s and device_sequence in ({placeholders})""",
+            (device_name, *sequences),
+        )
+    }
+    if frappe.db.table_exists("Rejected Sequence"):
+        used |= {
+            int(row[0])
+            for row in frappe.db.sql(
+                f"""select sequence from `tabRejected Sequence`
+                    where device = %s and sequence in ({placeholders})""",
+                (device_name, *sequences),
+            )
+        }
+    return used
+
+
+def _bulk_insert_events(fields, rows):
+    try:
+        frappe.db.bulk_insert(
+            "Face Attendance Event", fields=fields, values=rows, ignore_duplicates=True
+        )
+    except TypeError:
+        frappe.db.bulk_insert("Face Attendance Event", fields=fields, values=rows)
+
+
+def _insert_rejected_sequences(entries, now):
+    fields = [
+        "name",
+        "device",
+        "sequence",
+        "reason",
+        "creation",
+        "modified",
+        "owner",
+        "modified_by",
+        "docstatus",
+        "idx",
+    ]
+    rows = [
+        (
+            frappe.generate_hash(length=10),
+            device_name,
+            sequence,
+            reason,
+            now,
+            now,
+            "Administrator",
+            "Administrator",
+            0,
+            0,
+        )
+        for device_name, sequence, reason in entries
+    ]
+    frappe.db.bulk_insert("Rejected Sequence", fields=fields, values=rows)
 
 
 def _parse_payload(raw_body):
@@ -796,6 +1331,38 @@ def _touch_device(device, payload=None):
         device.db_set("app_version", app_version, update_modified=False)
 
 
+class _LightDevice:
+    """Device snapshot loaded with one db.get_value instead of a full document."""
+
+    def __init__(self, row):
+        for field in (
+            "name",
+            "device_id",
+            "enabled",
+            "public_key",
+            "branch_id",
+            "gate_id",
+            "assignment_version",
+            "last_received_sequence",
+            "app_version",
+            "last_sync_at",
+        ):
+            setattr(self, field, row.get(field))
+
+    def get(self, field, default=None):
+        return getattr(self, field, default) or default
+
+    def db_set(self, field, value, update_modified=True):
+        setattr(self, field, value)
+        frappe.db.set_value(
+            "Attendance Device",
+            self.name,
+            field,
+            value,
+            update_modified=update_modified,
+        )
+
+
 def _authenticated_device(device_id):
     if frappe.session.user == "Guest":
         frappe.throw(_("Authentication required"), frappe.AuthenticationError)
@@ -806,17 +1373,66 @@ def _authenticated_device(device_id):
     )
     if not name:
         frappe.throw(_("Device identity does not match authenticated user"), frappe.PermissionError)
-    device = frappe.get_doc("Attendance Device", name)
-    if not device.enabled or not device.public_key:
+    row = frappe.db.get_value(
+        "Attendance Device",
+        name,
+        [
+            "name",
+            "device_id",
+            "enabled",
+            "public_key",
+            "branch_id",
+            "gate_id",
+            "assignment_version",
+            "last_received_sequence",
+            "app_version",
+            "last_sync_at",
+        ],
+        as_dict=True,
+    )
+    if not row or not row.get("enabled") or not row.get("public_key"):
         frappe.throw(_("Device is disabled or not activated"), frappe.PermissionError)
-    return device
+    return _LightDevice(row)
 
 
-def _verify_signature(public_key_base64, raw_body, signature_base64):
+def _cache_get(key):
+    cache = getattr(frappe, "cache", None)
+    if cache is None:
+        return None
+    try:
+        getter = getattr(cache, "get_value", None) or cache().get_value
+        return getter(key)
+    except Exception:
+        return None
+
+
+def _cache_set(key, value, expires_in_sec=60):
+    cache = getattr(frappe, "cache", None)
+    if cache is None:
+        return
+    try:
+        setter = getattr(cache, "set_value", None) or cache().set_value
+        setter(key, value, expires_in_sec=expires_in_sec)
+    except Exception:
+        pass
+
+
+def _load_public_key(public_key_base64, device_name=None):
+    digest = hashlib.sha256(str(public_key_base64).encode()).hexdigest()[:16]
+    cache_key = f"face_attendance:pubkey:{device_name or 'unknown'}:{digest}"
+    cached = _cache_get(cache_key)
+    encoded = cached or public_key_base64
+    public_key = serialization.load_der_public_key(base64.b64decode(encoded, validate=True))
+    if cached is None:
+        _cache_set(cache_key, encoded, 60)
+    return public_key
+
+
+def _verify_signature(public_key_base64, raw_body, signature_base64, device_name=None):
     if not signature_base64:
         frappe.throw(_("Device signature is required"), frappe.AuthenticationError)
     try:
-        public_key = serialization.load_der_public_key(base64.b64decode(public_key_base64, validate=True))
+        public_key = _load_public_key(public_key_base64, device_name)
         if not isinstance(public_key, ec.EllipticCurvePublicKey):
             raise ValueError("Unexpected key type")
         public_key.verify(
@@ -873,6 +1489,8 @@ def _ingest_event(device, event):
         "model_version": event["model_version"],
         "template_version": event["template_version"],
         "roster_version": event["roster_version"],
+        "runner_up_score": _optional_float(event.get("runner_up_score")),
+        "margin": _non_negative_float(event.get("margin")),
         "disposition": disposition,
         "disposition_reason": reason,
     }).insert(ignore_permissions=True)
@@ -934,6 +1552,9 @@ def _disposition(device, event, captured_at):
         return "Quarantined", "outside_offline_window"
     if str(event["assignment_version"]) != str(device.assignment_version):
         return "Quarantined", "stale_assignment"
+    review_margin_below = frappe.db.get_single_value("Face Attendance Settings", "review_margin_below")
+    if recognition_helpers.is_low_confidence(event.get("margin"), review_margin_below):
+        return "Quarantined", "low_confidence"
     return "Accepted", None
 
 
@@ -942,29 +1563,29 @@ def _managed_attendance():
     return authority != "External Authority"
 
 
-def _create_checkin(event):
-    existing = frappe.db.get_value(
-        "Employee Checkin", {"face_attendance_event_id": event.event_id}, "name"
-    )
-    if existing:
-        event.db_set("employee_checkin", existing, update_modified=False)
-        return
-    checkin = frappe.get_doc({
-        "doctype": "Employee Checkin",
-        "employee": event.employee,
-        "time": event.captured_at,
-        "log_type": event.event_type,
-        "device_id": event.device,
-        "face_attendance_event_id": event.event_id,
-    }).insert(ignore_permissions=True)
-    event.db_set("employee_checkin", checkin.name, update_modified=False)
+_create_checkin = ingest_helpers.create_checkin
 
 
 def _advance_contiguous_sequence(device):
-    sequence = int(device.last_received_sequence or 0)
-    while frappe.db.exists(
-        "Face Attendance Event", {"device": device.name, "device_sequence": sequence + 1}
-    ):
-        sequence += 1
-    if sequence != int(device.last_received_sequence or 0):
+    last = int(device.last_received_sequence or 0)
+    stored = {
+        int(row[0])
+        for row in frappe.db.sql(
+            """select device_sequence from `tabFace Attendance Event`
+               where device = %s and device_sequence > %s""",
+            (device.name, last),
+        )
+    }
+    rejected = set()
+    if frappe.db.table_exists("Rejected Sequence"):
+        rejected = {
+            int(row[0])
+            for row in frappe.db.sql(
+                """select sequence from `tabRejected Sequence`
+                   where device = %s and sequence > %s""",
+                (device.name, last),
+            )
+        }
+    sequence = ingest_helpers.next_contiguous(last, stored, rejected)
+    if sequence != last:
         device.db_set("last_received_sequence", sequence, update_modified=False)
