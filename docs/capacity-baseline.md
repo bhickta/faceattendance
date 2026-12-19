@@ -61,3 +61,12 @@ checkouts across 3 employee-days).
 ## Multi-face frame timings
 
 Not measured (requires a physical reference Android phone).
+
+## Next
+
+- Run the seeded-site baseline and replace all "not measured" sections (indexes, load driver,
+  reports, ingest, jobs, enrollment) before production capacity claims.
+- If a 31-day all-company attendance summary exceeds 5 s after the implemented changes, open the
+  follow-up for a nightly `Attendance Daily Summary` table.
+- Run kiosk timing measurements on a physical reference phone for matcher and multi-face frame
+  budgets.
