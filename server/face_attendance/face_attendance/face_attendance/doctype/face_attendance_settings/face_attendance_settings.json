@@ -59,6 +59,19 @@
       "fieldtype": "Float",
       "default": "0",
       "description": "When > 0, accepted punches with match margin below this value are quarantined as low_confidence. Default 0 disables the band."
+    },
+    {
+      "fieldname": "flash_mode_enabled",
+      "label": "Enable Flash Mode",
+      "fieldtype": "Check",
+      "default": "0",
+      "description": "Global kill switch. Off forces legacy flow on every device."
+    },
+    {
+      "fieldname": "flash_config",
+      "label": "Flash Config (JSON)",
+      "fieldtype": "Long Text",
+      "description": "Optional FlashConfig overrides, clamped by the kiosk."
     }
   ],
   "permissions": [

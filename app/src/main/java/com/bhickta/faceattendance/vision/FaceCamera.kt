@@ -1,8 +1,13 @@
 package com.bhickta.faceattendance.vision
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.os.Build
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Size
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -23,6 +28,7 @@ class FaceCamera(
     private val activity: AppCompatActivity,
     private val previewView: PreviewView,
     private val onFaceObserved: (FaceObservation) -> Unit,
+    private val onAnalysisFrame: ((Bitmap) -> Unit)? = null,
 ) : AutoCloseable {
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val detector = FaceDetection.getClient(
@@ -33,6 +39,20 @@ class FaceCamera(
             .build(),
     )
     private var imageCapture: ImageCapture? = null
+    private val thermalGovernor = ThermalGovernor(::currentThermalStatus)
+    @Volatile private var flashFramesEnabled = false
+    @Volatile private var lastFrameProcessedMs = -1L
+    @Volatile private var lastFacePresentMs = -1L
+
+    fun setFlashFramesEnabled(enabled: Boolean) {
+        flashFramesEnabled = enabled
+    }
+
+    private fun currentThermalStatus(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return ThermalGovernor.THERMAL_STATUS_NONE
+        val powerManager = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return ThermalGovernor.THERMAL_STATUS_NONE
+        return powerManager.currentThermalStatus
+    }
 
     fun start() {
         val providerFuture = ProcessCameraProvider.getInstance(activity)
@@ -43,6 +63,7 @@ class FaceCamera(
             }
             val analysis = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setTargetResolution(Size(1280, 720))
                 .build()
             val captureUseCase = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
@@ -56,10 +77,22 @@ class FaceCamera(
                     return@setAnalyzer
                 }
 
+                val now = SystemClock.elapsedRealtime()
+                val facePresent = now - lastFacePresentMs <= 500L
+                val frameCallback = onAnalysisFrame
+                if (flashFramesEnabled && frameCallback != null &&
+                    thermalGovernor.shouldProcess(lastFrameProcessedMs, now, facePresent)
+                ) {
+                    lastFrameProcessedMs = now
+                    runCatching {
+                        frameCallback(YuvFrames.toBitmap(proxy, proxy.imageInfo.rotationDegrees))
+                    }
+                }
                 val input = InputImage.fromMediaImage(mediaImage, proxy.imageInfo.rotationDegrees)
                 detector.process(input)
                     .addOnSuccessListener { faces ->
                         val face = faces.singleOrNull()
+                        if (faces.isNotEmpty()) lastFacePresentMs = SystemClock.elapsedRealtime()
                         val left = face?.leftEyeOpenProbability
                         val right = face?.rightEyeOpenProbability
                         onFaceObserved(

@@ -68,6 +68,9 @@ class AttendanceSyncWorker(
                     ?: configuration.recognitionMargin,
                 recognitionLivenessThreshold = serverState.recognitionLivenessThreshold
                     ?: configuration.recognitionLivenessThreshold,
+                flashModeEnabled = serverState.flashModeEnabled ?: (serverState.flashMode != null),
+                flashMode = serverState.flashMode ?: "Off",
+                flashConfigJson = serverState.flashConfigJson ?: configuration.flashConfigJson,
             )
             DeviceConfigurationStore(applicationContext).save(updatedConfiguration)
             RecognitionConfigStore.current = RecognitionConfig.fromServer(

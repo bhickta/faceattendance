@@ -57,6 +57,14 @@ class AttendanceRepository(
                 rosterVersion = evidence.rosterVersion,
                 runnerUpScore = evidence.runnerUpScore,
                 margin = evidence.margin,
+                captureMode = evidence.flashEvidence?.captureMode,
+                captureGroupId = evidence.flashEvidence?.captureGroupId,
+                groupSize = evidence.flashEvidence?.groupSize,
+                trackAgeMs = evidence.flashEvidence?.trackAgeMs,
+                framesUsed = evidence.flashEvidence?.framesUsed,
+                escalated = evidence.flashEvidence?.escalated,
+                directionSource = evidence.flashEvidence?.directionSource,
+                shadowDecision = evidence.flashEvidence?.shadowDecision,
             )
         }
     }

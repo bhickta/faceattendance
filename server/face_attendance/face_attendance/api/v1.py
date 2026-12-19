@@ -18,6 +18,8 @@ from frappe import _
 from frappe.utils import add_to_date, get_system_timezone, now_datetime, today
 
 from face_attendance import embedding_cache as embedding_cache_helpers
+from face_attendance import flash_fields as flash_fields_helpers
+from face_attendance import flash_flags as flash_flags_helpers
 from face_attendance import ingest as ingest_helpers
 from face_attendance import recognition as recognition_helpers
 from face_attendance import roster as roster_helpers
@@ -370,6 +372,7 @@ def activate_device():
         "direction_mode": device.direction_mode,
         "assignment_version": device.assignment_version,
         "recognition_config": _recognition_config_for_branch(device.branch_id),
+        **_flash_config_fields(device),
         **_lease(),
     }
 
@@ -393,8 +396,16 @@ def sync_state():
         "direction_mode": device.direction_mode,
         "assignment_version": device.assignment_version,
         "recognition_config": _recognition_config_for_branch(device.branch_id),
+        **_flash_config_fields(device),
         **_lease(),
     }
+
+
+def _flash_config_fields(device):
+    enabled = frappe.db.get_single_value("Face Attendance Settings", "flash_mode_enabled")
+    config_value = frappe.db.get_single_value("Face Attendance Settings", "flash_config")
+    device_mode = device.get("flash_mode") if device.get("flash_mode") is not None else "Off"
+    return flash_flags_helpers.sync_flash_payload(enabled, device_mode, config_value)
 
 
 def _visible_roster_count(branch):
@@ -1025,6 +1036,14 @@ def submit_events():
         "roster_version",
         "runner_up_score",
         "margin",
+        "capture_mode",
+        "capture_group_id",
+        "group_size",
+        "track_age_ms",
+        "frames_used",
+        "escalated",
+        "direction_source",
+        "shadow_decision",
         "disposition",
         "disposition_reason",
         "creation",
@@ -1070,6 +1089,7 @@ def submit_events():
         payload_hash = hashlib.sha256(
             json.dumps(event, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
+        flash = flash_fields_helpers.sanitize_flash_fields(event)
         event_rows.append(
             (
                 event_id,
@@ -1096,6 +1116,14 @@ def submit_events():
                 event["roster_version"],
                 _optional_float(event.get("runner_up_score")),
                 _non_negative_float(event.get("margin")),
+                flash["capture_mode"],
+                flash["capture_group_id"],
+                flash["group_size"],
+                flash["track_age_ms"],
+                flash["frames_used"],
+                1 if flash["escalated"] else 0,
+                flash["direction_source"],
+                flash["shadow_decision"],
                 disposition,
                 disposition_reason,
                 now,
@@ -1346,6 +1374,7 @@ class _LightDevice:
             "last_received_sequence",
             "app_version",
             "last_sync_at",
+            "flash_mode",
         ):
             setattr(self, field, row.get(field))
 
@@ -1387,6 +1416,7 @@ def _authenticated_device(device_id):
             "last_received_sequence",
             "app_version",
             "last_sync_at",
+            "flash_mode",
         ],
         as_dict=True,
     )
@@ -1466,6 +1496,7 @@ def _ingest_event(device, event):
 
     captured_at = _captured_at(event["captured_at"])
     disposition, reason = _disposition(device, event, captured_at)
+    flash = flash_fields_helpers.sanitize_flash_fields(event)
     doc = frappe.get_doc({
         "doctype": "Face Attendance Event",
         "event_id": event_id,
@@ -1491,6 +1522,14 @@ def _ingest_event(device, event):
         "roster_version": event["roster_version"],
         "runner_up_score": _optional_float(event.get("runner_up_score")),
         "margin": _non_negative_float(event.get("margin")),
+        "capture_mode": flash["capture_mode"],
+        "capture_group_id": flash["capture_group_id"],
+        "group_size": flash["group_size"],
+        "track_age_ms": flash["track_age_ms"],
+        "frames_used": flash["frames_used"],
+        "escalated": 1 if flash["escalated"] else 0,
+        "direction_source": flash["direction_source"],
+        "shadow_decision": flash["shadow_decision"],
         "disposition": disposition,
         "disposition_reason": reason,
     }).insert(ignore_permissions=True)

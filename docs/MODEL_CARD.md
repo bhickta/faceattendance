@@ -60,6 +60,15 @@ lighting/backlight, real kiosk cameras and hardware, profile-photo vs on-device 
 real presentation attacks. A representative consented real-face dataset collected and retained
 under an owner-approved policy is still required before changing any band or enabling review.
 
+## Flash and batch thresholds (provisional)
+
+Flash decision numbers in `FlashConfig` (0.76 score, 0.10 margin, 0.90 liveness, 0.92 mean liveness,
+3 of 5 frames over 400 ms, pairwise 0.85, motion 3 degrees) are provisional, uncalibrated defaults and
+never weaker than the legacy thresholds. They must be validated by the quality-gate non-inferiority
+report before any site enables flash mode. The current gate result is recorded in
+`docs/evaluation/flash-report.md`: **FAIL / UNPROVEN** (no real pilot data collected), so flash mode
+remains off by default until owner-approved real pilot data passes the non-inferiority rules.
+
 ## Legal boundary
 
 The repository records the publishers' artifact licenses and checksums; this is not a legal opinion.

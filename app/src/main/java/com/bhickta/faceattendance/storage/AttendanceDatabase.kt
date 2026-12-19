@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [AttendanceEventEntity::class, DeviceStateEntity::class],
-    version = 2,
+    version = 4,
     exportSchema = true,
 )
 abstract class AttendanceDatabase : RoomDatabase() {
@@ -26,13 +26,31 @@ abstract class AttendanceDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE attendance_events ADD COLUMN captureMode TEXT")
+                db.execSQL("ALTER TABLE attendance_events ADD COLUMN captureGroupId TEXT")
+                db.execSQL("ALTER TABLE attendance_events ADD COLUMN groupSize INTEGER")
+                db.execSQL("ALTER TABLE attendance_events ADD COLUMN trackAgeMs INTEGER")
+                db.execSQL("ALTER TABLE attendance_events ADD COLUMN framesUsed INTEGER")
+                db.execSQL("ALTER TABLE attendance_events ADD COLUMN escalated INTEGER")
+                db.execSQL("ALTER TABLE attendance_events ADD COLUMN directionSource TEXT")
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE attendance_events ADD COLUMN shadowDecision TEXT")
+            }
+        }
+
         fun get(context: Context): AttendanceDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext,
                 AttendanceDatabase::class.java,
                 "face-attendance.db",
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
                 .also { instance = it }
         }
