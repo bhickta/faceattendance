@@ -12,8 +12,8 @@ android {
         applicationId = "com.bhickta.faceattendance"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "0.4.0"
+        versionCode = 17
+        versionName = "0.4.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "DEFAULT_API_BASE_URL", "\"https://example.invalid/\"")
