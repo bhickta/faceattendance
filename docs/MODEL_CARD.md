@@ -52,6 +52,21 @@ Flash decision numbers in `FlashConfig` (0.76 score, 0.10 margin, 0.90 liveness,
 never weaker than the legacy thresholds. They must be validated by the quality-gate non-inferiority
 report before any site enables flash mode.
 
+## Evaluation (synthetic baseline, 2026-12-19)
+
+`docs/evaluation/2026-report.md` records the first calibration harness run: 20,000 synthetic genuine
+scores (mean 0.850, sd 0.060) and 20,000 synthetic impostor scores (mean 0.251, sd 0.100), 1,000
+bootstrap resamples; no real employee faces or devices were used. Projected probe FAR uses
+`1 - (1 - f)^(N - 1)`. At target probe FAR 1e-5 the modelled thresholds are 0.7414 (N=25), 0.7811
+(N=200), 0.8166 (N=1,500), 0.8367 (N=5,000), with modelled FRR rising to 41.4% at N=5,000. Because
+this synthetic curve cannot satisfy the FRR target, the checked-in defaults (0.72 / 0.08 / 0.85)
+remain unchanged and the low-confidence review band ships off.
+
+What these numbers do **not** cover: real employee demographics, glasses/masks/beards/ageing,
+lighting/backlight, real kiosk cameras and hardware, profile-photo vs on-device enrollment, or
+real presentation attacks. A representative consented real-face dataset collected and retained
+under an owner-approved policy is still required before changing any band or enabling review.
+
 ## Legal boundary
 
 The repository records the publishers' artifact licenses and checksums; this is not a legal opinion.
