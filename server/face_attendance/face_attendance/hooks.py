@@ -25,9 +25,9 @@ scheduler_events = {
             "face_attendance.integrations.webhook.process_due_deliveries",
         ],
     },
+    "hourly": ["face_attendance.tasks.purge_expired_events"],
     "daily": [
         "face_attendance.tasks.expire_provisioning_tokens",
-        "face_attendance.tasks.purge_expired_events",
         "face_attendance.tasks.verify_roster_versions",
         "face_attendance.tasks.prune_rejected_sequences",
     ],

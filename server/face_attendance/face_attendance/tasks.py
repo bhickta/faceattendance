@@ -109,41 +109,105 @@ def expire_provisioning_tokens():
     )
 
 
-def purge_expired_events(limit=2000):
-    """Delete events older than the configured retention while keeping check ins."""
-    retention_days = int(
-        frappe.db.get_single_value("Face Attendance Settings", "event_retention_days") or 0
+PURGE_CHUNK_SIZE = 5000
+PURGE_BUDGET_SECONDS = 50
+
+
+def _retention_days():
+    return int(frappe.db.get_single_value("Face Attendance Settings", "event_retention_days") or 0)
+
+
+def _purge_candidates(cutoff, limit=PURGE_CHUNK_SIZE):
+    return frappe.db.sql(
+        """select e.name from `tabFace Attendance Event` e
+           where e.creation < %s
+             and not exists (
+                 select 1 from `tabAttendance Delivery` d
+                 where d.event = e.name and d.status in ('Pending', 'Retry', 'Processing')
+             )
+           order by e.creation asc
+           limit %s""",
+        (cutoff, limit),
+        as_dict=True,
     )
+
+
+def _active_delivery_events(names):
+    if not names:
+        return set()
+    placeholders = ", ".join(["%s"] * len(names))
+    rows = frappe.db.sql(
+        f"""select distinct event from `tabAttendance Delivery`
+            where event in ({placeholders})
+              and status in ('Pending', 'Retry', 'Processing')""",
+        tuple(names),
+        as_dict=True,
+    )
+    return {row.event for row in rows}
+
+
+def purge_expired_events(budget_seconds=PURGE_BUDGET_SECONDS):
+    """Set-based purge in chunks; keeps checkins and never deletes active deliveries."""
+    from face_attendance import jobs as job_helpers
+
+    retention_days = _retention_days()
     if retention_days <= 0:
         return 0
     cutoff = frappe.utils.add_days(frappe.utils.now_datetime(), -retention_days)
-    names = frappe.get_all(
-        "Face Attendance Event",
-        filters={"creation": ["<", cutoff]},
-        pluck="name",
-        limit_page_length=limit,
-    )
-    if not names:
-        return 0
 
-    frappe.db.delete("Attendance Delivery", {"event": ["in", names]})
-    frappe.db.sql(
-        """update `tabEmployee Checkin`
-        set face_attendance_event_id = null
-        where face_attendance_event_id in %(names)s""",
-        {"names": names},
-    )
-    frappe.flags.face_attendance_maintenance = True
-    try:
-        for name in names:
-            frappe.delete_doc(
-                "Face Attendance Event",
-                name,
-                ignore_permissions=True,
-                force=True,
+    def step():
+        candidates = [row.name for row in _purge_candidates(cutoff)]
+        if not candidates:
+            return 0
+        names = job_helpers.plan_purge_chunk(candidates, _active_delivery_events(candidates))
+        if not names:
+            return 0
+        placeholders = ", ".join(["%s"] * len(names))
+        frappe.flags.face_attendance_maintenance = True
+        try:
+            frappe.db.sql(
+                f"""delete from `tabAttendance Delivery`
+                    where event in ({placeholders}) and status in ('Delivered', 'Failed')""",
+                tuple(names),
             )
-        frappe.db.commit()
-    finally:
-        frappe.flags.face_attendance_maintenance = False
-    return len(names)
+            frappe.db.sql(
+                f"""update `tabEmployee Checkin`
+                    set face_attendance_event_id = null
+                    where face_attendance_event_id in ({placeholders})""",
+                tuple(names),
+            )
+            frappe.db.sql(
+                f"delete from `tabFace Attendance Event` where name in ({placeholders})",
+                tuple(names),
+            )
+            frappe.db.commit()
+        finally:
+            frappe.flags.face_attendance_maintenance = False
+        return len(names)
+
+    return job_helpers.time_boxed(budget_seconds, step)
+
+
+@frappe.whitelist()
+def purge_preview():
+    """Dry-run count of rows a purge would remove."""
+    frappe.only_for("System Manager")
+    retention_days = _retention_days()
+    if retention_days <= 0:
+        return {"retention_days": retention_days, "candidate_events": 0, "protected_events": 0}
+    cutoff = frappe.utils.add_days(frappe.utils.now_datetime(), -retention_days)
+    candidates = frappe.db.sql(
+        """select e.name from `tabFace Attendance Event` e
+           where e.creation < %s""",
+        (cutoff,),
+        as_dict=True,
+    )
+    names = [row.name for row in candidates]
+    protected = _active_delivery_events(names)
+    return {
+        "retention_days": retention_days,
+        "cutoff": str(cutoff),
+        "candidate_events": len(names) - len(protected),
+        "protected_events": len(protected),
+    }
 
