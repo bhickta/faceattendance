@@ -20,6 +20,12 @@ with the P-256 key bound at activation (header `X-Device-Signature`). Every body
 Signing: `signature = base64(ECDSA_SHA256(private_key, raw_body))`. Event ingestion is idempotent on
 `event_id` and rejects reused device sequences.
 
+Optional additive flash/batch evidence keys in each event (all nullable, absent for legacy punches;
+`schema_version` stays 1): `capture_mode` (`LEGACY` | `FLASH`), `capture_group_id` (UUID),
+`group_size` (1-8), `track_age_ms` (0-60000), `frames_used` (1-20), `escalated` (bool) and
+`direction_source` (`GATE` | `TOGGLE` | `BUTTON`). Invalid values are stored empty and the event is
+still accepted; the payload hash still covers the exact submitted body.
+
 `submit_events` returns `results[]` with `accepted`, `quarantined`, `duplicate` or `rejected` status.
 `accepted` means the event row is durably stored; the `Employee Checkin` projection and webhook
 deliveries follow in a background job (target under 60 s). Rejection reason codes are

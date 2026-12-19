@@ -55,6 +55,35 @@ paths:
                   next_cursor: {type: [string, "null"]}
                   page_size: {type: integer}
                   warning: {type: string}
+  /submit_events:
+    post:
+      summary: Submit a batch of attendance events (optional flash evidence fields)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [schema_version, device_id, events]
+              properties:
+                schema_version: {type: integer, const: 1}
+                device_id: {type: string}
+                events:
+                  type: array
+                  maxItems: 100
+                  items:
+                    type: object
+                    properties:
+                      capture_mode: {type: [string, "null"], enum: [LEGACY, FLASH, null]}
+                      capture_group_id: {type: [string, "null"], format: uuid}
+                      group_size: {type: [integer, "null"], minimum: 1, maximum: 8}
+                      track_age_ms: {type: [integer, "null"], minimum: 0, maximum: 60000}
+                      frames_used: {type: [integer, "null"], minimum: 1, maximum: 20}
+                      escalated: {type: [boolean, "null"]}
+                      direction_source: {type: [string, "null"], enum: [GATE, TOGGLE, BUTTON, null]}
+      responses:
+        "200":
+          description: Per-event results
 components:
   securitySchemes:
     deviceSignature:
