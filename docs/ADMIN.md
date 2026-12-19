@@ -94,6 +94,40 @@ bench --site your-site execute face_attendance.tasks.purge_preview
 
 See `docs/API.md` for payloads and verification snippets.
 
+## Flash evidence and quality report
+
+Each punch can carry optional read-only evidence: `capture_mode` (`LEGACY`/`FLASH`),
+`capture_group_id` (UUID shared by punches confirmed in the same 2 s group), `group_size`,
+`track_age_ms` (first sight to confirmation), `frames_used`, `escalated` and `direction_source`
+(`GATE`/`TOGGLE`/`BUTTON`). Legacy punches leave them empty. Invalid values are stored empty rather
+than rejecting the punch. The new **Flash Quality** report (HR Manager / System Manager) shows counts
+by branch, day and mode, escalation rate, median track age and a group-size mismatch column for
+data-quality checks; date windows are capped at 92 days. Values worth reviewing include
+`escalated = 1` with a low match margin.
+
+## Flash and batch lane
+
+When the server enables flash mode for a device, the kiosk shows the hands-free lane instead of the
+single-face buttons:
+
+- **Direction**: `IN` and `OUT` gates work as configured. On `SELECT` devices the supervisor sets the
+  always-visible IN/OUT toggle; it affects only later punches and is logged in `direction_source`.
+- **Screen**: "Step up to the camera"; tracked faces show progress; confirmed row shows masked name
+  plus direction/time (enable `show_full_name` only if the site requires it). The list keeps the last
+  six outcomes newest first and sounds one short success tone, no tone for repeats, a different tone
+  for "Look at the camera".
+- **Escalation**: at 3 s the screen says "Look at the camera"; at 6 s the legacy Check in/Check out
+  buttons and blink flow appear for that person. Below legacy liveness thresholds the existing
+  refusal message is shown.
+- **Repeats**: within the 30 s cooldown a repeat appears as a quiet "Already recorded HH:mm" row;
+  lingering in front of the camera records one punch.
+- **Turning it off**: set `Face Attendance Settings.flash_mode_enabled` off (global kill switch) or
+  the device `flash_mode` to `Off`; devices apply it on next sync and within 24 hours worst case.
+  The lane also falls back to legacy on empty roster, expired authorization, severe thermal status,
+  three consecutive engine failures, or the kill switch.
+- **Troubleshooting**: no recognition in bright backlight or from too far away escalates to the
+  buttons; ask the person to step closer (face at least 140 px at 1280 x 720).
+
 ## Monitoring
 
 - `face_attendance.api.insights.health` — status snapshot for dashboards/alerting.
