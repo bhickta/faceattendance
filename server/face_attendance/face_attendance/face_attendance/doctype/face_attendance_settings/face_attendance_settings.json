@@ -24,6 +24,13 @@
       "label": "Allow Employees to Self-Register from the Portal",
       "fieldtype": "Check",
       "default": "0"
+    },
+    {
+      "fieldname": "max_roster_size",
+      "label": "Maximum Roster Size per Kiosk",
+      "fieldtype": "Int",
+      "default": "5000",
+      "reqd": 1
     }
   ],
   "permissions": [

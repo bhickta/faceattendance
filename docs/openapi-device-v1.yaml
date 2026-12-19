@@ -1,0 +1,73 @@
+openapi: 3.1.0
+info:
+  title: Face Attendance Device API
+  version: 1.0.0
+  description: Signed kiosk endpoints. All request bodies carry schema_version 1.
+servers:
+  - url: /api/method/face_attendance.api.v1
+paths:
+  /sync_roster:
+    post:
+      summary: Synchronize the encrypted device roster
+      description: |
+        Auth and rate limits stay at the gateway/proxy; the app validates the P-256 signature.
+        A template with no Allowed Branch rows is visible only when all_branches is set.
+      security:
+        - deviceSignature: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [schema_version, device_id, roster_version]
+              properties:
+                schema_version: {type: integer, const: 1}
+                device_id: {type: string}
+                app_version: {type: string}
+                roster_version: {type: string, description: "Last version returned, <branch>:<global>"}
+                roster_mode: {type: string, enum: [v2]}
+                supports_delta: {type: boolean}
+                cursor: {type: string, description: "Last template name from the previous page"}
+                page_size: {type: integer, minimum: 1, maximum: 500, default: 500}
+      responses:
+        "200":
+          description: Roster response
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [changed, roster_version, model_version]
+                properties:
+                  changed: {type: boolean}
+                  mode: {type: string, enum: [unchanged, delta, full]}
+                  roster_version: {type: string}
+                  model_version: {type: string}
+                  templates:
+                    type: array
+                    items: {$ref: "#/components/schemas/Template"}
+                  added_or_changed:
+                    type: array
+                    items: {$ref: "#/components/schemas/Template"}
+                  removed:
+                    type: array
+                    items: {type: string}
+                  next_cursor: {type: [string, "null"]}
+                  page_size: {type: integer}
+                  warning: {type: string}
+components:
+  securitySchemes:
+    deviceSignature:
+      type: apiKey
+      in: header
+      name: X-Device-Signature
+      description: base64(ECDSA_SHA256(private_key, raw_body))
+  schemas:
+    Template:
+      type: object
+      required: [person_id, display_name, template_version, embedding]
+      properties:
+        person_id: {type: string}
+        display_name: {type: string}
+        template_version: {type: string}
+        embedding: {type: string, description: "Base64 of 256 little-endian float32 values"}

@@ -16,6 +16,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from frappe import _
 from frappe.utils import add_to_date, get_system_timezone, now_datetime, today
 
+from face_attendance import roster as roster_helpers
+
 MAX_BATCH_SIZE = 100
 MAXIMUM_ENROLLMENT_PHOTOS = 10
 DUPLICATE_SIMILARITY_THRESHOLD = 0.72
@@ -200,6 +202,7 @@ def _register_face(employee_doc, images, branches):
     template.template_version = result["template_version"]
     template.embedding = result["embedding"]
     template.consent_recorded_at = now_datetime()
+    template.all_branches = 0
     template.set("allowed_branches", [])
     for branch in allowed:
         template.append("allowed_branches", {"branch": branch})
@@ -208,6 +211,8 @@ def _register_face(employee_doc, images, branches):
     device_filters = {"enabled": 1}
     if allowed:
         device_filters["branch_id"] = ["in", allowed]
+    else:
+        device_filters["name"] = ["in", []]
     return {
         "employee": employee_doc.name,
         "employee_name": employee_doc.employee_name,
@@ -364,49 +369,223 @@ def sync_roster():
     payload = _parse_payload(raw_body)
     device = _authenticated_device(payload.get("device_id"))
     _verify_signature(device.public_key, raw_body, frappe.get_request_header("X-Device-Signature"))
-    rows = frappe.db.sql(
-        """select bt.name, bt.modified, bt.template_version, bt.embedding,
-                  e.biometric_person_id, e.employee_name
-           from `tabBiometric Template` bt
-           inner join `tabEmployee` e on e.name = bt.employee
-            where bt.enabled = 1 and bt.model_version = %s
-              and coalesce(e.biometric_person_id, '') != ''
-              and (
-                not exists (select 1 from `tabAllowed Branch` ab where ab.parent = bt.name)
-                or exists (
-                  select 1 from `tabAllowed Branch` ab
-                  where ab.parent = bt.name and ab.branch = %s
-                )
-              )
-            order by bt.name""",
-        (BIOMETRIC_MODEL_VERSION, device.branch_id),
-        as_dict=True,
+    branch = device.branch_id
+    branch_version, global_version = _roster_versions(branch)
+    server_version = roster_helpers.combine_version(branch_version, global_version)
+    v2 = (
+        bool(payload.get("supports_delta"))
+        or payload.get("roster_mode") == "v2"
+        or payload.get("cursor") is not None
     )
-    version_material = "\n".join(
-        f"{row.name}|{row.modified}|{row.template_version}|{row.biometric_person_id}|{row.employee_name}"
-        for row in rows
-    )
-    roster_version = hashlib.sha256(
-        f"{BIOMETRIC_MODEL_VERSION}\n{version_material}".encode()
-    ).hexdigest()
+    kiosk_version = payload.get("roster_version")
+
+    if v2 and payload.get("cursor") is not None:
+        mode = "full"
+    else:
+        branch_floor = _roster_log_floor(branch, branch_version)
+        global_floor = _roster_log_floor(roster_helpers.GLOBAL_BRANCH, global_version)
+        mode, server_version = roster_helpers.select_roster_mode(
+            kiosk_version,
+            branch_version,
+            global_version,
+            branch_floor,
+            global_floor,
+        )
+
+    if mode == "unchanged":
+        response = {
+            "changed": False,
+            "mode": "unchanged",
+            "roster_version": server_version,
+            "model_version": BIOMETRIC_MODEL_VERSION,
+            **_lease(),
+        }
+        _touch_device(device, payload)
+        return response
+
+    warning = _roster_cap_warning(branch)
+    if not v2:
+        # Old kiosk app versions: single full response capped at max_roster_size.
+        rows = _roster_rows(branch, cursor=None, limit=_roster_max_size())
+        response = {
+            "changed": True,
+            "roster_version": server_version,
+            "model_version": BIOMETRIC_MODEL_VERSION,
+            "templates": [_roster_template(row) for row in rows],
+            **_lease(),
+        }
+        if warning:
+            response["warning"] = warning
+        _touch_device(device, payload)
+        return response
+
+    if mode == "delta":
+        response = _roster_delta_response(
+            branch,
+            kiosk_version,
+            server_version,
+            payload.get("cursor"),
+        )
+        if warning:
+            response["warning"] = warning
+        _touch_device(device, payload)
+        return response
+
+    page_size = roster_helpers.clamp_page_size(payload.get("page_size"))
+    cursor = payload.get("cursor")
+    rows = _roster_rows(branch, cursor=cursor, limit=page_size + 1)
+    page, next_cursor = roster_helpers.page_slice(rows, page_size)
     response = {
-        "changed": payload.get("roster_version") != roster_version,
-        "roster_version": roster_version,
+        "changed": True,
+        "mode": "full",
+        "roster_version": server_version,
         "model_version": BIOMETRIC_MODEL_VERSION,
+        "templates": [_roster_template(row) for row in page],
+        "next_cursor": next_cursor,
+        "page_size": page_size,
         **_lease(),
     }
-    if response["changed"]:
-        response["templates"] = [
-            {
-                "person_id": row.biometric_person_id,
-                "display_name": row.employee_name,
-                "template_version": row.template_version,
-                "embedding": row.embedding,
-            }
-            for row in rows
-        ]
+    if warning:
+        response["warning"] = warning
     _touch_device(device, payload)
     return response
+
+
+def _roster_max_size():
+    value = frappe.db.get_single_value("Face Attendance Settings", "max_roster_size")
+    try:
+        return max(1, int(value or 5000))
+    except (TypeError, ValueError):
+        return 5000
+
+
+def _roster_cap_warning(branch):
+    count = frappe.db.sql(
+        """select count(*)
+           from `tabBiometric Template` bt
+           inner join `tabEmployee` e on e.name = bt.employee
+           where bt.enabled = 1 and bt.model_version = %(model_version)s
+             and coalesce(e.biometric_person_id, '') != ''
+             and (
+                   coalesce(bt.all_branches, 0) = 1
+                   or exists (
+                       select 1 from `tabAllowed Branch` ab
+                       where ab.parent = bt.name and ab.branch = %(branch)s
+                   )
+             )""",
+        {"model_version": BIOMETRIC_MODEL_VERSION, "branch": branch},
+    )[0][0]
+    cap = _roster_max_size()
+    if count > cap:
+        return f"roster size {count} exceeds max_roster_size {cap}"
+    return None
+
+
+def _roster_versions(branch):
+    rows = frappe.db.sql(
+        """select branch, version from `tabRoster Version`
+           where branch in (%s, %s)""",
+        (branch, roster_helpers.GLOBAL_BRANCH),
+        as_dict=True,
+    )
+    found = {row.branch: int(row.version or 0) for row in rows}
+    return found.get(branch, 0), found.get(roster_helpers.GLOBAL_BRANCH, 0)
+
+
+def _roster_log_floor(branch, current_version):
+    cutoff = now_datetime() - timedelta(days=roster_helpers.LOG_RETENTION_DAYS)
+    minimum = frappe.db.sql(
+        """select min(version) from `tabRoster Change`
+           where branch = %s and creation >= %s""",
+        (branch, cutoff),
+    )[0][0]
+    if minimum is None:
+        return int(current_version or 0)
+    return max(0, int(minimum) - 1)
+
+
+def _roster_rows(branch, cursor=None, person_ids=None, limit=500):
+    conditions = [
+        "bt.enabled = 1",
+        "bt.model_version = %(model_version)s",
+        "coalesce(e.biometric_person_id, '') != ''",
+        """(coalesce(bt.all_branches, 0) = 1
+            or exists (
+                select 1 from `tabAllowed Branch` ab
+                where ab.parent = bt.name and ab.branch = %(branch)s
+            ))""",
+    ]
+    params = {"model_version": BIOMETRIC_MODEL_VERSION, "branch": branch}
+    if cursor:
+        conditions.append("bt.name > %(cursor)s")
+        params["cursor"] = cursor
+    if person_ids is not None:
+        if not person_ids:
+            return []
+        placeholders = ", ".join(f"%(person_{index})s" for index in range(len(person_ids)))
+        conditions.append(f"e.biometric_person_id in ({placeholders})")
+        for index, person_id in enumerate(person_ids):
+            params[f"person_{index}"] = person_id
+    where = " and ".join(conditions)
+    return frappe.db.sql(
+        f"""select bt.name, bt.modified, bt.template_version, bt.embedding,
+                   e.biometric_person_id, e.employee_name
+            from `tabBiometric Template` bt
+            inner join `tabEmployee` e on e.name = bt.employee
+            where {where}
+            order by bt.name asc
+            limit {int(limit)}""",
+        params,
+        as_dict=True,
+    )
+
+
+def _roster_template(row):
+    return {
+        "person_id": row.biometric_person_id,
+        "display_name": row.employee_name,
+        "template_version": row.template_version,
+        "embedding": row.embedding,
+    }
+
+
+def _roster_delta_response(branch, kiosk_version, server_version, cursor):
+    parsed = roster_helpers.parse_version(kiosk_version) or (0, 0)
+    kiosk_branch, kiosk_global = parsed
+    cutoff = now_datetime() - timedelta(days=roster_helpers.LOG_RETENTION_DAYS)
+    changes = frappe.db.sql(
+        """select person_id, action, version, branch, creation from `tabRoster Change`
+           where creation >= %s
+             and (
+                 (branch = %s and version > %s)
+                 or (branch = %s and version > %s)
+             )
+           order by version asc, creation asc""",
+        (
+            cutoff,
+            branch,
+            kiosk_branch,
+            roster_helpers.GLOBAL_BRANCH,
+            kiosk_global,
+        ),
+        as_dict=True,
+    )
+    actions = roster_helpers.latest_actions(changes)
+    removed = sorted(person for person, action in actions.items() if action == "Remove")
+    upsert_ids = sorted(person for person, action in actions.items() if action != "Remove")
+    upsert_rows = _roster_rows(branch, person_ids=upsert_ids, limit=max(1, len(upsert_ids)))
+    found = {row.biometric_person_id for row in upsert_rows}
+    removed = sorted(set(removed) | (set(upsert_ids) - found))
+    return {
+        "changed": True,
+        "mode": "delta",
+        "roster_version": server_version,
+        "model_version": BIOMETRIC_MODEL_VERSION,
+        "added_or_changed": [_roster_template(row) for row in upsert_rows],
+        "removed": removed,
+        "next_cursor": cursor,
+        **_lease(),
+    }
 
 
 
@@ -553,7 +732,10 @@ def approve_registration(
     template.template_version = registration.template_version
     template.embedding = registration.embedding
     template.consent_recorded_at = registration.consent_recorded_at or now_datetime()
+    template.all_branches = 0
     template.set("allowed_branches", [])
+    if registration.branch_id:
+        template.append("allowed_branches", {"branch": registration.branch_id})
     template.save(ignore_permissions=True)
 
     if _managed_attendance() and registration.captured_at:
