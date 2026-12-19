@@ -18,6 +18,8 @@ data class RecognitionEvidence(
     val modelVersion: String,
     val templateVersion: String,
     val rosterVersion: String,
+    val runnerUpScore: Double? = null,
+    val margin: Double? = null,
 )
 
 data class DeviceAssignment(

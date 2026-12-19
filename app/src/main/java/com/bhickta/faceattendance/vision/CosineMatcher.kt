@@ -2,7 +2,13 @@ package com.bhickta.faceattendance.vision
 
 import kotlin.math.sqrt
 
-data class TemplateMatch(val template: FaceTemplate, val similarity: Float)
+data class TemplateMatch(
+    val template: FaceTemplate,
+    val similarity: Float,
+    val runnerUp: Float = 0f,
+) {
+    val margin: Float get() = similarity - runnerUp
+}
 
 object CosineMatcher {
     fun best(
@@ -51,8 +57,9 @@ object CosineMatcher {
             }
         }
         if (bestIndex < 0) return null
+        val runnerUp = secondScore.coerceAtLeast(0f)
         if (bestScore < threshold || bestScore - secondScore < minimumMargin) return null
-        return TemplateMatch(TemplateMatrix.matchedTemplate(matrix, bestIndex), bestScore)
+        return TemplateMatch(TemplateMatrix.matchedTemplate(matrix, bestIndex), bestScore, runnerUp)
     }
 
     fun normalize(values: FloatArray): FloatArray {

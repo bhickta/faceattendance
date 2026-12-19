@@ -220,6 +220,8 @@ class AttendanceApiClient(
         put("model_version", event.modelVersion)
         put("template_version", event.templateVersion)
         put("roster_version", event.rosterVersion)
+        event.runnerUpScore?.let { put("runner_up_score", it) }
+        event.margin?.let { put("margin", it) }
     }
 
     private fun parseAcknowledgements(root: JSONObject): List<EventAcknowledgement> {

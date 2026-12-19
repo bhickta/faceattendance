@@ -55,6 +55,8 @@ class AttendanceRepository(
                 modelVersion = evidence.modelVersion,
                 templateVersion = evidence.templateVersion,
                 rosterVersion = evidence.rosterVersion,
+                runnerUpScore = evidence.runnerUpScore,
+                margin = evidence.margin,
             )
         }
     }

@@ -983,6 +983,8 @@ def submit_events():
         "model_version",
         "template_version",
         "roster_version",
+        "runner_up_score",
+        "margin",
         "disposition",
         "disposition_reason",
         "creation",
@@ -1052,6 +1054,8 @@ def submit_events():
                 event["model_version"],
                 event["template_version"],
                 event["roster_version"],
+                _optional_float(event.get("runner_up_score")),
+                _non_negative_float(event.get("margin")),
                 disposition,
                 disposition_reason,
                 now,
@@ -1095,6 +1099,23 @@ def _maybe_int(value):
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _optional_float(value):
+    if value is None or value == "":
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _non_negative_float(value):
+    parsed = _optional_float(value)
+    if parsed is None:
+        return None
+    return max(0.0, parsed)
 
 
 def _existing_payload_hashes(events):
@@ -1428,6 +1449,8 @@ def _ingest_event(device, event):
         "model_version": event["model_version"],
         "template_version": event["template_version"],
         "roster_version": event["roster_version"],
+        "runner_up_score": _optional_float(event.get("runner_up_score")),
+        "margin": _non_negative_float(event.get("margin")),
         "disposition": disposition,
         "disposition_reason": reason,
     }).insert(ignore_permissions=True)

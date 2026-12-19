@@ -104,6 +104,8 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
                         modelVersion = MODEL_VERSION,
                         templateVersion = match.template.templateVersion,
                         rosterVersion = roster.version,
+                        runnerUpScore = match.runnerUp.toDouble(),
+                        margin = match.margin.toDouble(),
                     ),
                     displayName = match.template.displayName,
                 )
