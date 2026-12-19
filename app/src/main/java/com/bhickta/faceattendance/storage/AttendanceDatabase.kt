@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [AttendanceEventEntity::class, DeviceStateEntity::class],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 abstract class AttendanceDatabase : RoomDatabase() {
@@ -38,13 +38,19 @@ abstract class AttendanceDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE attendance_events ADD COLUMN shadowDecision TEXT")
+            }
+        }
+
         fun get(context: Context): AttendanceDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext,
                 AttendanceDatabase::class.java,
                 "face-attendance.db",
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
                 .also { instance = it }
         }

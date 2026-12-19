@@ -36,7 +36,7 @@ class MigrationTest {
             "src/main/java/com/bhickta/faceattendance/storage/AttendanceDatabase.kt",
         ).readText()
         assertTrue(source.contains("Migration(2, 3)"))
-        assertTrue(source.contains("addMigrations(MIGRATION_1_2, MIGRATION_2_3)"))
+        assertTrue(source.contains("addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)"))
         assertTrue(source.contains("ADD COLUMN captureMode TEXT"))
         assertTrue(!source.contains("fallbackToDestructiveMigration"))
     }

@@ -238,6 +238,7 @@ class AttendanceApiClient(
             framesUsed = event.framesUsed,
             escalated = event.escalated,
             directionSource = event.directionSource,
+            shadowDecision = event.shadowDecision,
         )
         flashFieldMap(flash).forEach { (key, value) -> put(key, value) }
     }

@@ -34,6 +34,7 @@ import com.bhickta.faceattendance.storage.AttendanceDatabase
 import com.bhickta.faceattendance.storage.DuplicatePunchException
 import com.bhickta.faceattendance.storage.SyncState
 import com.bhickta.faceattendance.flash.FaceBox
+import com.bhickta.faceattendance.flash.FlashConfig
 import com.bhickta.faceattendance.flash.FlashLaneController
 import com.bhickta.faceattendance.flash.FlashMode
 import com.bhickta.faceattendance.flash.FlashSwitch
@@ -44,6 +45,8 @@ import com.bhickta.faceattendance.flash.LaneResultAdapter
 import com.bhickta.faceattendance.flash.LaneState
 import com.bhickta.faceattendance.flash.LaneView
 import com.bhickta.faceattendance.flash.LaneViewState
+import com.bhickta.faceattendance.flash.ShadowDecision
+import com.bhickta.faceattendance.flash.ShadowRecorder
 import com.bhickta.faceattendance.flash.shouldEnableLane
 import com.bhickta.faceattendance.sync.SyncScheduler
 import com.bhickta.faceattendance.ui.applyCompatInsets
@@ -85,6 +88,7 @@ class MainActivity : AppCompatActivity() {
     private var flashLaneController: FlashLaneController? = null
     private var laneResultAdapter: LaneResultAdapter? = null
     private var lastLaneSyncRequestAt = 0L
+    private var shadowRecorder: ShadowRecorder? = null
 
     private val provisionDevice = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -229,7 +233,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startCamera() {
         val laneFrameCallback: ((android.graphics.Bitmap) -> Unit)? =
-            if (flashLaneController != null) {
+            if (flashLaneController != null || shadowRecorder != null) {
                 { bitmap -> onLaneFrame(bitmap) }
             } else {
                 null
@@ -254,7 +258,7 @@ class MainActivity : AppCompatActivity() {
                 }
             },
         ).also {
-            it.setFlashFramesEnabled(flashLaneController != null)
+            it.setFlashFramesEnabled(flashLaneController != null || shadowRecorder != null)
             it.start()
         }
         updateButtons()
@@ -301,6 +305,9 @@ class MainActivity : AppCompatActivity() {
     private fun configureFlashLane() {
         val configuration = DeviceConfigurationStore(this).get() ?: return
         val flashMode = effectiveFlashMode()
+        if (flashMode == FlashMode.SHADOW) {
+            shadowRecorder = ShadowRecorder(config = FlashConfig.fromServer(emptyMap()))
+        }
         if (flashMode == FlashMode.OFF ||
             !shouldEnableLane(true, flashMode.name)
         ) {
@@ -356,7 +363,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onLaneFrame(bitmap: android.graphics.Bitmap) {
-        val controller = flashLaneController ?: run {
+        val controller = flashLaneController
+        val shadow = shadowRecorder
+        if (controller == null && shadow == null) {
             bitmap.recycle()
             return
         }
@@ -386,11 +395,14 @@ class MainActivity : AppCompatActivity() {
                     embedding = result.embedding ?: FloatArray(0),
                 )
             }
-            controller.onFrameObservations(
-                observations,
-                nowMs = now,
-                engineFailure = results.any { it.error != null },
-            )
+            if (controller != null) {
+                controller.onFrameObservations(
+                    observations,
+                    nowMs = now,
+                    engineFailure = results.any { it.error != null },
+                )
+            }
+            shadow?.onObservations(observations, now)
         }
     }
 
@@ -663,12 +675,27 @@ class MainActivity : AppCompatActivity() {
         }
         val confidence = ClockTrust.timestampConfidence(contentResolver, configuration)
         val bootCount = Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, -1)
+        val shadowDecision = shadowRecorder?.completeLegacyPunch(
+            match.evidence.personId,
+            SystemClock.elapsedRealtime(),
+        )
+        val punchEvidence = if (shadowDecision != null) {
+            match.evidence.copy(
+                flashEvidence = FlashEvidence(
+                    shadowDecision = shadowDecision.name.let {
+                        if (it == "UNDECIDED") "UNDECIDED" else it
+                    },
+                ),
+            )
+        } else {
+            match.evidence
+        }
         val outcome = runCatching {
             withContext(Dispatchers.IO) {
                 AttendanceRepository(
                     AttendanceDatabase.get(this@MainActivity).attendanceEventDao(),
                 ).record(
-                    evidence = match.evidence,
+                    evidence = punchEvidence,
                     assignment = DeviceAssignment(
                         deviceId = configuration.deviceId,
                         branchId = configuration.branchId,
