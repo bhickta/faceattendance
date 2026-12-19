@@ -20,6 +20,14 @@ with the P-256 key bound at activation (header `X-Device-Signature`). Every body
 Signing: `signature = base64(ECDSA_SHA256(private_key, raw_body))`. Event ingestion is idempotent on
 `event_id` and rejects reused device sequences.
 
+`submit_events` returns `results[]` with `accepted`, `quarantined`, `duplicate` or `rejected` status.
+`accepted` means the event row is durably stored; the `Employee Checkin` projection and webhook
+deliveries follow in a background job (target under 60 s). Rejection reason codes are
+`missing_fields`, `bad_uuid`, `device_mismatch`, `assignment_mismatch`, `bad_event_type`,
+`bad_sequence`, `bad_score`, `bad_field`, `bad_timestamp`, `unknown_person`, `event_id_reused` and
+`sequence_used`. Old app versions sending `schema_version: 1` keep working. Recommended gateway limits:
+100 KB body, 10 requests/second per site, 100 events per `submit_events` (about 60 KB).
+
 ### Roster sync v2
 
 A `Biometric Template` is visible to a branch kiosk only when it is enabled and either

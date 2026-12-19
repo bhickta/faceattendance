@@ -39,6 +39,12 @@ Not measured (no disposable Frappe site or worker). The implementation targets: 
 chunks of 200 every minute for up to 50 s, purge chunks of 5,000 in set-based SQL, reconcile 1,000
 per minute. Existing estimates remain labelled as estimates.
 
+## Report performance
+
+Not measured on a 1,000,000-row seeded site (no Frappe test site). API paging contract is documented
+in `docs/API.md`; follow-up if a 31-day summary exceeds 5 s: a nightly `Attendance Daily Summary`
+table under "Next".
+
 ## Enrollment duplicate checks
 
 Not measured at 5,000/50,000 templates (no harness/site). Matrix build and query targets: about 10 to
