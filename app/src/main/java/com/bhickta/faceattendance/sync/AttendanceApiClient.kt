@@ -28,6 +28,9 @@ data class ServerState(
     val gateId: String?,
     val directionMode: String?,
     val assignmentVersion: String?,
+    val recognitionThreshold: Double? = null,
+    val recognitionMargin: Double? = null,
+    val recognitionLivenessThreshold: Double? = null,
 )
 
 data class SubmissionResult(
@@ -239,6 +242,7 @@ class AttendanceApiClient(
 
     private fun parseServerState(root: JSONObject): ServerState {
         val payload = root.optJSONObject("message") ?: root
+        val recognition = payload.optJSONObject("recognition_config")
         return ServerState(
             serverTimeEpochMillis = payload.getLong("server_time_epoch_millis"),
             authorizationExpiresAtEpochMillis = payload.getLong("authorization_expires_at_epoch_millis"),
@@ -246,7 +250,15 @@ class AttendanceApiClient(
             gateId = payload.optString("gate_id").takeIf(String::isNotBlank),
             directionMode = payload.optString("direction_mode").takeIf(String::isNotBlank),
             assignmentVersion = payload.optString("assignment_version").takeIf(String::isNotBlank),
+            recognitionThreshold = recognition?.optDoubleOrNull("threshold"),
+            recognitionMargin = recognition?.optDoubleOrNull("margin"),
+            recognitionLivenessThreshold = recognition?.optDoubleOrNull("liveness_threshold"),
         )
+    }
+
+    private fun JSONObject.optDoubleOrNull(key: String): Double? {
+        if (!has(key) || isNull(key)) return null
+        return runCatching { getDouble(key) }.getOrNull()
     }
 
     companion object {

@@ -45,6 +45,13 @@
       "fieldtype": "Float",
       "default": "0.60",
       "description": "Similarity in [floor, threshold) is flagged as a possible duplicate for HR review."
+    },
+    {
+      "fieldname": "recognition_bands",
+      "label": "Recognition Bands",
+      "fieldtype": "Table",
+      "options": "Recognition Band",
+      "description": "Optional per-roster-size thresholds; empty uses compiled defaults (0.72 / 0.08 / 0.85)."
     }
   ],
   "permissions": [

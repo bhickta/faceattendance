@@ -19,6 +19,7 @@ from frappe.utils import add_to_date, get_system_timezone, now_datetime, today
 
 from face_attendance import embedding_cache as embedding_cache_helpers
 from face_attendance import ingest as ingest_helpers
+from face_attendance import recognition as recognition_helpers
 from face_attendance import roster as roster_helpers
 from face_attendance.embedding_index import EmbeddingIndex
 
@@ -368,6 +369,7 @@ def activate_device():
         "gate_id": device.gate_id,
         "direction_mode": device.direction_mode,
         "assignment_version": device.assignment_version,
+        "recognition_config": _recognition_config_for_branch(device.branch_id),
         **_lease(),
     }
 
@@ -390,8 +392,46 @@ def sync_state():
         "gate_id": device.gate_id,
         "direction_mode": device.direction_mode,
         "assignment_version": device.assignment_version,
+        "recognition_config": _recognition_config_for_branch(device.branch_id),
         **_lease(),
     }
+
+
+def _visible_roster_count(branch):
+    return frappe.db.sql(
+        """select count(*)
+           from `tabBiometric Template` bt
+           inner join `tabEmployee` e on e.name = bt.employee
+           where bt.enabled = 1 and bt.model_version = %(model_version)s
+             and coalesce(e.biometric_person_id, '') != ''
+             and (
+                   coalesce(bt.all_branches, 0) = 1
+                   or exists (
+                       select 1 from `tabAllowed Branch` ab
+                       where ab.parent = bt.name and ab.branch = %(branch)s
+                   )
+             )""",
+        {"model_version": BIOMETRIC_MODEL_VERSION, "branch": branch},
+    )[0][0]
+
+
+def _recognition_config_for_branch(branch):
+    roster_size = _visible_roster_count(branch)
+    bands = []
+    try:
+        settings = frappe.get_single("Face Attendance Settings")
+        for row in settings.get("recognition_bands") or []:
+            bands.append(
+                {
+                    "max_roster": row.get("max_roster"),
+                    "threshold": row.get("threshold"),
+                    "margin": row.get("margin"),
+                    "liveness": row.get("liveness"),
+                }
+            )
+    except Exception:
+        bands = []
+    return recognition_helpers.config_for_roster_size(roster_size, bands)
 
 
 @frappe.whitelist(methods=["POST"])

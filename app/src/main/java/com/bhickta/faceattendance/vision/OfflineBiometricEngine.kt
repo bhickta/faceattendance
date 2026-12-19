@@ -6,6 +6,7 @@ import android.graphics.PointF
 import android.graphics.Rect
 import com.bhickta.faceattendance.attendance.BiometricTimingStats
 import com.bhickta.faceattendance.attendance.RecognitionEvidence
+import com.bhickta.faceattendance.device.DeviceConfigurationStore
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
@@ -38,6 +39,17 @@ import kotlin.math.min
 class OfflineBiometricEngine(context: Context) : BiometricEngine {
     private val appContext = context.applicationContext
     private val rosterStore = BiometricRosterStore(appContext)
+
+    init {
+        DeviceConfigurationStore(appContext).get()?.let { configuration ->
+            RecognitionConfigStore.current = RecognitionConfig.fromServer(
+                configuration.recognitionThreshold,
+                configuration.recognitionMargin,
+                configuration.recognitionLivenessThreshold,
+                RecognitionConfigStore.current,
+            )
+        }
+    }
     private val detector: FaceDetector = FaceDetection.getClient(
         FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
@@ -113,9 +125,9 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
         }
     }
 
-    private fun recognitionThreshold(): Float = MATCH_THRESHOLD
+    private fun recognitionThreshold(): Float = RecognitionConfigStore.current.threshold
 
-    private fun recognitionMargin(): Float = MINIMUM_MATCH_MARGIN
+    private fun recognitionMargin(): Float = RecognitionConfigStore.current.margin
 
     override suspend fun enroll(bitmap: Bitmap): EnrollmentResult = when (val capture = capture(bitmap)) {
         is CaptureResult.QualityRejected -> EnrollmentResult.QualityRejected(capture.reason)
@@ -143,7 +155,9 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
             val quality = imageQuality(frame, face.boundingBox)
             if (!quality.acceptable) return CaptureResult.QualityRejected("image_quality")
             val liveness = passiveLiveness(models.passiveLiveness, frame, face.boundingBox)
-            if (liveness < LIVENESS_THRESHOLD) return CaptureResult.LivenessFailed
+            if (liveness < RecognitionConfigStore.current.livenessThreshold) {
+                return CaptureResult.LivenessFailed
+            }
             val aligned = align(frame, face) ?: return CaptureResult.QualityRejected("landmarks")
             val vector = try {
                 embedding(models.recognition, aligned)

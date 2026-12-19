@@ -12,6 +12,8 @@ import com.bhickta.faceattendance.vision.BiometricRoster
 import com.bhickta.faceattendance.vision.BiometricRosterStore
 import com.bhickta.faceattendance.vision.FaceTemplate
 import com.bhickta.faceattendance.vision.OfflineBiometricEngine
+import com.bhickta.faceattendance.vision.RecognitionConfig
+import com.bhickta.faceattendance.vision.RecognitionConfigStore
 import com.bhickta.faceattendance.vision.RosterApply
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -52,16 +54,27 @@ class AttendanceSyncWorker(
             } while (batches < MAXIMUM_BATCHES_PER_RUN && dao.pendingCount() > 0)
 
             val serverState = lastServerState ?: client.syncState()
-            DeviceConfigurationStore(applicationContext).save(
-                configuration.copy(
-                    branchId = serverState.branchId ?: configuration.branchId,
-                    gateId = serverState.gateId ?: configuration.gateId,
-                    directionMode = serverState.directionMode ?: configuration.directionMode,
-                    assignmentVersion = serverState.assignmentVersion ?: configuration.assignmentVersion,
-                    serverTimeEpochMillis = serverState.serverTimeEpochMillis,
-                    elapsedAtServerTimeMillis = SystemClock.elapsedRealtime(),
-                    authorizationExpiresAtEpochMillis = serverState.authorizationExpiresAtEpochMillis,
-                ),
+            val updatedConfiguration = configuration.copy(
+                branchId = serverState.branchId ?: configuration.branchId,
+                gateId = serverState.gateId ?: configuration.gateId,
+                directionMode = serverState.directionMode ?: configuration.directionMode,
+                assignmentVersion = serverState.assignmentVersion ?: configuration.assignmentVersion,
+                serverTimeEpochMillis = serverState.serverTimeEpochMillis,
+                elapsedAtServerTimeMillis = SystemClock.elapsedRealtime(),
+                authorizationExpiresAtEpochMillis = serverState.authorizationExpiresAtEpochMillis,
+                recognitionThreshold = serverState.recognitionThreshold
+                    ?: configuration.recognitionThreshold,
+                recognitionMargin = serverState.recognitionMargin
+                    ?: configuration.recognitionMargin,
+                recognitionLivenessThreshold = serverState.recognitionLivenessThreshold
+                    ?: configuration.recognitionLivenessThreshold,
+            )
+            DeviceConfigurationStore(applicationContext).save(updatedConfiguration)
+            RecognitionConfigStore.current = RecognitionConfig.fromServer(
+                updatedConfiguration.recognitionThreshold,
+                updatedConfiguration.recognitionMargin,
+                updatedConfiguration.recognitionLivenessThreshold,
+                RecognitionConfigStore.current,
             )
             val now = System.currentTimeMillis()
             dao.deleteAcknowledgedBefore(now - TimeUnit.DAYS.toMillis(30))

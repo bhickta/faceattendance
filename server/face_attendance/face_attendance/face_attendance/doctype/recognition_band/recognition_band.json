@@ -1,0 +1,13 @@
+{
+  "doctype": "DocType",
+  "name": "Recognition Band",
+  "module": "Face Attendance",
+  "istable": 1,
+  "fields": [
+    {"fieldname": "max_roster", "label": "Maximum Roster Size", "fieldtype": "Int", "reqd": 1, "in_list_view": 1},
+    {"fieldname": "threshold", "label": "Match Threshold", "fieldtype": "Float", "default": "0.72", "in_list_view": 1},
+    {"fieldname": "margin", "label": "Minimum Margin", "fieldtype": "Float", "default": "0.08", "in_list_view": 1},
+    {"fieldname": "liveness", "label": "Liveness Threshold", "fieldtype": "Float", "default": "0.85", "in_list_view": 1}
+  ],
+  "permissions": []
+}
