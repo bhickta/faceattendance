@@ -48,8 +48,12 @@ All remain estimates until `drive.py --scenario roster` is run on a seeded site.
 
 ## Kiosk match timings
 
-Not measured (requires a physical reference Android phone). JVM reference parity/allocation test
-passes; 5,000-row scan target is under 20 ms median.
+Reference JVM measurement (OpenJDK 17, Linux x86_64, 50 scans after 20 warm-up scans, 256-float
+unit vectors, top-two scan only): 100 templates p50 0.040 ms / p95 0.042 ms; 1,000 templates p50
+0.188 ms / p95 0.205 ms; 5,000 templates p50 0.496 ms / p95 0.620 ms. Estimated 5,000-row matrix
+memory 5.58 MB (under the 8 MB target). Physical reference Android phone measurement was not
+possible (no device attached); the JVM proxy is under the 20 ms target at 5,000 rows. 5,000 rows p95
+targeted under 20 ms on phone still needs device confirmation; heap ~1.1 KB/template.
 
 ## Event ingest
 
