@@ -72,4 +72,11 @@
     <string name="self_registration_pending">Your registration is already awaiting approval</string>
     <string name="self_registration_failed">Registration failed: %1$s</string>
     <string name="self_registration_sample_saved">Sample %1$d of %2$d saved</string>
+    <string name="lane_step_up">Step up to the camera</string>
+    <string name="lane_look_at_camera">Look at the camera</string>
+    <string name="lane_already_recorded">Already recorded %1$s</string>
+    <string name="lane_direction_in">IN</string>
+    <string name="lane_direction_out">OUT</string>
+    <string name="lane_supervisor_toggle">Supervisor direction toggle</string>
+    <string name="lane_could_not_save">Could not save, please press the button</string>
 </resources>
