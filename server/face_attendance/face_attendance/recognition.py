@@ -24,6 +24,25 @@ def _default_band(max_roster):
 DEFAULT_BANDS = [_default_band(100), _default_band(1000), _default_band(5000)]
 
 
+def is_low_confidence(margin, review_margin_below):
+    """True only when the review band is enabled (> 0) and margin is strictly below it."""
+    try:
+        threshold = float(review_margin_below or 0)
+    except (TypeError, ValueError):
+        threshold = 0.0
+    if threshold <= 0:
+        return False
+    if margin is None or margin == "":
+        return False
+    try:
+        value = float(margin)
+    except (TypeError, ValueError):
+        return False
+    if value != value or value in (float("inf"), float("-inf")):
+        return False
+    return value < threshold
+
+
 def clamp_value(value, default, minimum, maximum):
     try:
         parsed = float(value)

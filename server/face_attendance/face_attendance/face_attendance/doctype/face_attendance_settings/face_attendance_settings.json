@@ -52,6 +52,13 @@
       "fieldtype": "Table",
       "options": "Recognition Band",
       "description": "Optional per-roster-size thresholds; empty uses compiled defaults (0.72 / 0.08 / 0.85)."
+    },
+    {
+      "fieldname": "review_margin_below",
+      "label": "Review Match Margin Below",
+      "fieldtype": "Float",
+      "default": "0",
+      "description": "When > 0, accepted punches with match margin below this value are quarantined as low_confidence. Default 0 disables the band."
     }
   ],
   "permissions": [

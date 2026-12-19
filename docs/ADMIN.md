@@ -63,6 +63,16 @@ records a score in `[duplicate_review_floor, threshold)` (default 0.60 to 0.72) 
 the named lock `face_attendance_enroll` (30 s); if the lock is unavailable the request fails with a
 retry message and writes nothing. Memory is about 1 KB per enabled template per worker.
 
+## Recognition thresholds and low-confidence review
+
+Recognition bands are chosen by roster size (`Face Attendance Settings.recognition_bands`, empty
+uses compiled defaults 0.72 score / 0.08 margin / 0.85 liveness) and delivered in `sync_state`;
+the kiosk clamps values to safe bounds. The synthetic baseline in `docs/evaluation/2026-report.md`
+could not meet the false-reject target at large rosters, so no band values were changed. To enable
+low-confidence review, set `review_margin_below` (float, default `0` = off) to a margin value; punches
+whose recorded `margin` is strictly below it are stored as `Quarantined / low_confidence` and create
+no Employee Checkin. Old kiosk versions without `margin` are unaffected.
+
 ## Retention
 
 `Face Attendance Settings.event_retention_days` (default 90) drives an hourly, time-boxed (50 s)
