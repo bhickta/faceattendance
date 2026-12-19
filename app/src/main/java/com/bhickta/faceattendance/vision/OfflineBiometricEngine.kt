@@ -54,18 +54,18 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
     }
 
     override val isReady: Boolean
-        get() = initialization.isSuccess && rosterStore.get()?.templates?.isNotEmpty() == true
+        get() = initialization.isSuccess && (rosterStore.get()?.matrix?.size ?: 0) > 0
 
     override val isEnrollmentReady: Boolean
         get() = initialization.isSuccess
 
     override val rosterSize: Int
-        get() = rosterStore.get()?.templates?.size ?: 0
+        get() = rosterStore.get()?.matrix?.size ?: 0
 
     override suspend fun identify(bitmap: Bitmap): BiometricResult {
         val roster = rosterStore.get()
             ?: return BiometricResult.Unavailable("Biometric roster has not synchronized")
-        if (roster.templates.isEmpty()) {
+        if (roster.matrix.size == 0) {
             return BiometricResult.Unavailable("Biometric roster is empty")
         }
         return when (val capture = capture(bitmap)) {
@@ -73,12 +73,16 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
             CaptureResult.LivenessFailed -> BiometricResult.LivenessFailed
             is CaptureResult.Unavailable -> BiometricResult.Unavailable(capture.reason)
             is CaptureResult.Success -> {
-                val match = CosineMatcher.best(
-                    probe = capture.embedding,
-                    templates = roster.templates,
-                    threshold = MATCH_THRESHOLD,
-                    minimumMargin = MINIMUM_MATCH_MARGIN,
-                ) ?: return BiometricResult.NoMatch
+                val match = try {
+                    CosineMatcher.best(
+                        probe = capture.embedding,
+                        matrix = roster.matrix,
+                        threshold = recognitionThreshold(),
+                        minimumMargin = recognitionMargin(),
+                    )
+                } catch (_: IllegalArgumentException) {
+                    return BiometricResult.Unavailable("Biometric probe is invalid")
+                } ?: return BiometricResult.NoMatch
                 BiometricResult.Match(
                     evidence = RecognitionEvidence(
                         personId = match.template.personId,
@@ -93,6 +97,10 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
             }
         }
     }
+
+    private fun recognitionThreshold(): Float = MATCH_THRESHOLD
+
+    private fun recognitionMargin(): Float = MINIMUM_MATCH_MARGIN
 
     override suspend fun enroll(bitmap: Bitmap): EnrollmentResult = when (val capture = capture(bitmap)) {
         is CaptureResult.QualityRejected -> EnrollmentResult.QualityRejected(capture.reason)
