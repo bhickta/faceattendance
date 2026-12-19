@@ -2,6 +2,8 @@ package com.bhickta.faceattendance.sync
 
 import com.bhickta.faceattendance.BuildConfig
 import com.bhickta.faceattendance.attendance.BiometricTimingStats
+import com.bhickta.faceattendance.attendance.FlashEvidence
+import com.bhickta.faceattendance.attendance.flashFieldMap
 import com.bhickta.faceattendance.device.DeviceConfiguration
 import com.bhickta.faceattendance.device.DeviceKeyManager
 import com.bhickta.faceattendance.storage.AttendanceEventEntity
@@ -225,6 +227,16 @@ class AttendanceApiClient(
         put("roster_version", event.rosterVersion)
         event.runnerUpScore?.let { put("runner_up_score", it) }
         event.margin?.let { put("margin", it) }
+        val flash = FlashEvidence(
+            captureMode = event.captureMode,
+            captureGroupId = event.captureGroupId,
+            groupSize = event.groupSize,
+            trackAgeMs = event.trackAgeMs,
+            framesUsed = event.framesUsed,
+            escalated = event.escalated,
+            directionSource = event.directionSource,
+        )
+        flashFieldMap(flash).forEach { (key, value) -> put(key, value) }
     }
 
     private fun parseAcknowledgements(root: JSONObject): List<EventAcknowledgement> {

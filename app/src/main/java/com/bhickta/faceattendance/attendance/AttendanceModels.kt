@@ -11,6 +11,29 @@ enum class TimestampConfidence {
     CLOCK_CHANGED,
 }
 
+data class FlashEvidence(
+    val captureMode: String? = null,
+    val captureGroupId: String? = null,
+    val groupSize: Int? = null,
+    val trackAgeMs: Int? = null,
+    val framesUsed: Int? = null,
+    val escalated: Boolean? = null,
+    val directionSource: String? = null,
+)
+
+fun flashFieldMap(evidence: FlashEvidence?): Map<String, Any> {
+    if (evidence == null) return emptyMap()
+    val result = LinkedHashMap<String, Any>()
+    evidence.captureMode?.let { result["capture_mode"] = it }
+    evidence.captureGroupId?.let { result["capture_group_id"] = it }
+    evidence.groupSize?.let { result["group_size"] = it }
+    evidence.trackAgeMs?.let { result["track_age_ms"] = it }
+    evidence.framesUsed?.let { result["frames_used"] = it }
+    evidence.escalated?.let { result["escalated"] = it }
+    evidence.directionSource?.let { result["direction_source"] = it }
+    return result
+}
+
 data class RecognitionEvidence(
     val personId: String,
     val matchScore: Double,
@@ -20,6 +43,7 @@ data class RecognitionEvidence(
     val rosterVersion: String,
     val runnerUpScore: Double? = null,
     val margin: Double? = null,
+    val flashEvidence: FlashEvidence? = null,
 )
 
 data class DeviceAssignment(
