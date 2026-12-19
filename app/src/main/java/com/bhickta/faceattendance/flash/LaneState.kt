@@ -60,3 +60,7 @@ fun maskName(fullName: String, showFullName: Boolean): String {
     if (parts.size == 1) return parts[0]
     return "${parts.first()} ${parts.last().first().uppercaseChar()}."
 }
+
+/** Server kill switch plus per-device flash mode gate. */
+fun shouldEnableLane(flashModeEnabled: Boolean?, flashMode: String?): Boolean =
+    flashModeEnabled == true && !flashMode.equals("Off", ignoreCase = true)

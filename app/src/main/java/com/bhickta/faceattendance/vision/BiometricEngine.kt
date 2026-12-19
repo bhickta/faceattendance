@@ -17,6 +17,10 @@ data class FaceResult(
     val topScore: Float = 0f,
     val runnerUpScore: Float = 0f,
     val embedding: FloatArray? = null,
+    val yaw: Float = 0f,
+    val roll: Float = 0f,
+    val eyeOpenProbability: Float? = null,
+    val displayName: String? = null,
     val error: String? = null,
 )
 

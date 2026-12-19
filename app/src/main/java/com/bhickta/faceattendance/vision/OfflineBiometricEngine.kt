@@ -193,6 +193,9 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
                 .filter { it.first in selectedIds }
                 .distinctBy { it.first }
                 .map { (trackId, face, faceBox) ->
+                    val leftEye = face.leftEyeOpenProbability
+                    val rightEye = face.rightEyeOpenProbability
+                    val eyeOpen = if (leftEye != null && rightEye != null) minOf(leftEye, rightEye) else null
                     try {
                         if (!stages.passesPoseAndSize(face, mat)) {
                             return@map FaceResult(
@@ -200,6 +203,9 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
                                 faceBox = faceBox,
                                 qualityOk = false,
                                 qualityRejectedReason = "pose_or_size",
+                                yaw = face.headEulerAngleY,
+                                roll = face.headEulerAngleZ,
+                                eyeOpenProbability = eyeOpen,
                             )
                         }
                         val quality = stages.imageQuality(mat, face.boundingBox)
@@ -209,6 +215,9 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
                                 faceBox = faceBox,
                                 qualityOk = false,
                                 qualityRejectedReason = "image_quality",
+                                yaw = face.headEulerAngleY,
+                                roll = face.headEulerAngleZ,
+                                eyeOpenProbability = eyeOpen,
                             )
                         }
                         val liveness = stages.passiveLiveness(mat, face.boundingBox)
@@ -219,6 +228,9 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
                                 qualityOk = false,
                                 qualityRejectedReason = "landmarks",
                                 livenessScore = liveness,
+                                yaw = face.headEulerAngleY,
+                                roll = face.headEulerAngleZ,
+                                eyeOpenProbability = eyeOpen,
                             )
                         val vector = try {
                             stages.embedding(aligned)
@@ -244,6 +256,10 @@ class OfflineBiometricEngine(context: Context) : BiometricEngine {
                             topScore = match?.similarity ?: 0f,
                             runnerUpScore = match?.runnerUp ?: 0f,
                             embedding = vector,
+                            yaw = face.headEulerAngleY,
+                            roll = face.headEulerAngleZ,
+                            eyeOpenProbability = eyeOpen,
+                            displayName = match?.template?.displayName,
                         )
                     } catch (error: Throwable) {
                         FaceResult(
