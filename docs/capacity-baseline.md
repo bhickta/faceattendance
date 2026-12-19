@@ -28,7 +28,11 @@ per minute. Existing estimates remain labelled as estimates.
 
 ## Report query plans
 
-Not measured (requires a seeded site).
+Not measured (requires a seeded site; `EXPLAIN` before/after for `attendance_events`,
+`attendance_summary`, `Missing Checkout`, `Daily Attendance Summary`, and `health` are still
+pending). The parity fixture for `Missing Checkout` is
+`server/face_attendance/face_attendance/tests/fixtures/missing_checkout.json` (2 planted missing
+checkouts across 3 employee-days).
 
 ## Multi-face frame timings
 

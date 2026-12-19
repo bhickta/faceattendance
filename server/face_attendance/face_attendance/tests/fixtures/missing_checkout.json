@@ -1,0 +1,16 @@
+{
+  "description": "Parity fixture for Missing Checkout report; planted missing checkouts are IN rows with no OUT row on the same employee-day.",
+  "checkins": [
+    {"employee": "EMP-1", "employee_name": "Asha", "device": "D-1", "time": "2026-12-01 08:00:00", "log_type": "IN"},
+    {"employee": "EMP-1", "employee_name": "Asha", "device": "D-1", "time": "2026-12-01 17:00:00", "log_type": "OUT"},
+    {"employee": "EMP-2", "employee_name": "Bala", "device": "D-1", "time": "2026-12-01 08:05:00", "log_type": "IN"},
+    {"employee": "EMP-2", "employee_name": "Bala", "device": "D-1", "time": "2026-12-01 12:30:00", "log_type": "IN"},
+    {"employee": "EMP-3", "employee_name": "Chitra", "device": "D-2", "time": "2026-12-01 09:00:00", "log_type": "IN"},
+    {"employee": "EMP-3", "employee_name": "Chitra", "device": "D-2", "time": "2026-12-02 09:00:00", "log_type": "IN"},
+    {"employee": "EMP-3", "employee_name": "Chitra", "device": "D-2", "time": "2026-12-02 18:00:00", "log_type": "OUT"}
+  ],
+  "expected_missing": [
+    {"employee": "EMP-2", "day": "2026-12-01", "first_in": "2026-12-01 08:05:00", "last_in": "2026-12-01 12:30:00"},
+    {"employee": "EMP-3", "day": "2026-12-01", "first_in": "2026-12-01 09:00:00", "last_in": "2026-12-01 09:00:00"}
+  ]
+}
