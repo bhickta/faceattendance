@@ -20,6 +20,12 @@ Not measured. Existing ticket numbers remain estimates and are labelled as such.
 
 Not measured (requires a physical reference Android phone).
 
+## Background jobs
+
+Not measured (no disposable Frappe site or worker). The implementation targets: webhook drain
+chunks of 200 every minute for up to 50 s, purge chunks of 5,000 in set-based SQL, reconcile 1,000
+per minute. Existing estimates remain labelled as estimates.
+
 ## Report query plans
 
 Not measured (requires a seeded site).

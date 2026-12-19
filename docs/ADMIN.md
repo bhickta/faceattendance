@@ -56,9 +56,15 @@ online once to renew.
 
 ## Retention
 
-`Face Attendance Settings.event_retention_days` (default 90) drives a daily purge
-(`face_attendance.tasks.purge_expired_events`). The purge keeps Employee Checkins and removes only
-the raw event evidence; set `0` to disable.
+`Face Attendance Settings.event_retention_days` (default 90) drives an hourly, time-boxed (50 s)
+set-based purge (`face_attendance.tasks.purge_expired_events`) in chunks of 5,000 events. It keeps
+Employee Checkins (clearing their event link), deletes only finished deliveries, and never deletes an
+event that still has a Pending, Retry or Processing delivery. Set `0` to disable. Run the dry run as a
+System Manager:
+
+```bash
+bench --site your-site execute face_attendance.tasks.purge_preview
+```
 
 ## Integrations
 
@@ -77,5 +83,18 @@ See `docs/API.md` for payloads and verification snippets.
 ## Scaling notes
 
 - Events are unique on `(device, device_sequence)`; ingestion is idempotent and batched.
-- Webhook delivery and check-in reconciliation run as background jobs on the `short` queue.
-- The employee roster sync is versioned (SHA-256) so devices only download changes.
+- Background jobs (Frappe scheduler):
+  - `reconcile_pending_checkins` runs every minute, claims up to 1,000 accepted events older than
+    30 s and exits early when none are waiting.
+  - `face_attendance.integrations.webhook.process_due_deliveries` runs every minute for up to 50 s,
+    claims chunks of 200 deliveries and enqueues `deliver_chunk` on the `short` queue. Recommended
+    workers: one `short` worker (two for headroom) and one `default` worker for ingest follow-ups.
+  - `purge_expired_events` runs hourly; `verify_roster_versions` and
+    `prune_rejected_sequences` run daily.
+- Webhook destinations accept `batch_size` 1 to 100 (default 1 keeps the existing single-event
+  contract); batches send `{"schema_version":1,"events":[...]}` with a hash `Idempotency-Key`.
+- `insights.health` reports `delivery_backlog`, `oldest_pending_delivery_age_seconds`,
+  `events_awaiting_checkin_age_seconds` and `purge_backlog_rows`, and turns `degraded` when delivery
+  age exceeds 900 s, check-in age exceeds 300 s or purge backlog exceeds three days of event volume.
+- The employee roster sync is versioned per branch/global counter and sends unchanged, delta or
+  500-template pages; the kiosk stores a binary v2 encrypted roster.
