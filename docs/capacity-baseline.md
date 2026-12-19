@@ -88,7 +88,13 @@ checkouts across 3 employee-days).
 
 ## Multi-face frame timings
 
-Not measured (requires a physical reference Android phone).
+Fallback applied: no physical reference Android phone or emulator with a real camera is attached, so
+per-stage ms, 1/2/4-face frame timings, delivered 1280x720 resolution, fps and 10-minute thermal
+numbers are **not measured** and remain labelled estimates. JVM unit tests cover frame budget
+scheduling (at most 4 faces processed, no track starved more than 3 frames), thermal governor
+(2 fps reduction within 2 s at moderate or worse with a fake provider) and track-id stabilisation.
+Device qualification (per-face under 120 ms, 4-face under 400 ms, native memory growth under 5 MB
+over 10,000 frames) remains required before enabling flash mode on any site.
 
 ## Next
 

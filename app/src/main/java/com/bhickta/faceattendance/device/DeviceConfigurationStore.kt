@@ -25,6 +25,9 @@ data class DeviceConfiguration(
     val recognitionThreshold: Double? = null,
     val recognitionMargin: Double? = null,
     val recognitionLivenessThreshold: Double? = null,
+    val flashModeEnabled: Boolean = false,
+    val flashMode: String = "Off",
+    val flashConfigJson: String? = null,
 )
 
 class DeviceConfigurationStore(context: Context) {
@@ -59,6 +62,9 @@ class DeviceConfigurationStore(context: Context) {
                     "recognition_liveness_threshold",
                     null,
                 )?.toDoubleOrNull(),
+                flashModeEnabled = preferences.getBoolean("flash_mode_enabled", false),
+                flashMode = preferences.getString("flash_mode", "Off") ?: "Off",
+                flashConfigJson = preferences.getString("flash_config", null),
             )
         }.getOrNull()
     }
@@ -82,6 +88,9 @@ class DeviceConfigurationStore(context: Context) {
         configuration.recognitionLivenessThreshold?.let {
             editor.putString("recognition_liveness_threshold", it.toString())
         }
+        editor.putBoolean("flash_mode_enabled", configuration.flashModeEnabled)
+        editor.putString("flash_mode", configuration.flashMode)
+        configuration.flashConfigJson?.let { editor.putString("flash_config", it) }
         editor.apply()
     }
 

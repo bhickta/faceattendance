@@ -12,13 +12,25 @@ with the P-256 key bound at activation (header `X-Device-Signature`). Every body
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `activate_device` | POST (guest) | Exchange a one-time activation token + public key for API credentials. |
-| `sync_state` | POST | Lease, assignment (`branch`, `gate`, `direction mode`) and server time. |
+| `sync_state` | POST | Lease, assignment (`branch`, `gate`, `direction mode`), recognition thresholds and server time; optional `flash_mode`/`flash_config` when enabled. |
 | `sync_roster` | POST | Branch-scoped roster: unchanged, delta or paged full response (see below). |
 | `submit_events` | POST | Idempotent batch of attendance events (max 100). |
 | `submit_self_registration` | POST | Unknown person self-registration for HR approval. |
 
 Signing: `signature = base64(ECDSA_SHA256(private_key, raw_body))`. Event ingestion is idempotent on
 `event_id` and rejects reused device sequences.
+
+`sync_state` and `activate_device` include `recognition_config` (`threshold`, `margin`,
+`liveness_threshold`, `band_max_roster`). When `Face Attendance Settings.flash_mode_enabled` is on and
+the device `flash_mode` is `Shadow` or `On`, the response also includes `flash_mode` and
+`flash_config`; otherwise those keys are omitted (default off).
+
+Optional additive flash/batch evidence keys in each event (all nullable, absent for legacy punches;
+`schema_version` stays 1): `capture_mode` (`LEGACY` | `FLASH`), `capture_group_id` (UUID),
+`group_size` (1-8), `track_age_ms` (0-60000), `frames_used` (1-20), `escalated` (bool) and
+`direction_source` (`GATE` | `TOGGLE` | `BUTTON`). Invalid values are stored empty and the event is
+still accepted; the payload hash still covers the exact submitted body. They are shown in the **Flash
+Quality** report as counts, escalation rate, median track age and group-size mismatch checks.
 
 `submit_events` returns `results[]` with `accepted`, `quarantined`, `duplicate` or `rejected` status.
 `accepted` means the event row is durably stored; the `Employee Checkin` projection and webhook

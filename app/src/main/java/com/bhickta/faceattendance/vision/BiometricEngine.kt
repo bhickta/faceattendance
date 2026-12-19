@@ -4,6 +4,25 @@ import android.graphics.Bitmap
 import android.content.Context
 import com.bhickta.faceattendance.BuildConfig
 import com.bhickta.faceattendance.attendance.RecognitionEvidence
+import com.bhickta.faceattendance.flash.FaceBox
+import com.bhickta.faceattendance.flash.FlashConfig
+
+data class FaceResult(
+    val trackId: Int,
+    val faceBox: FaceBox,
+    val qualityOk: Boolean,
+    val qualityRejectedReason: String? = null,
+    val livenessScore: Float? = null,
+    val topPersonId: String? = null,
+    val topScore: Float = 0f,
+    val runnerUpScore: Float = 0f,
+    val embedding: FloatArray? = null,
+    val yaw: Float = 0f,
+    val roll: Float = 0f,
+    val eyeOpenProbability: Float? = null,
+    val displayName: String? = null,
+    val error: String? = null,
+)
 
 interface BiometricEngine : AutoCloseable {
     val isReady: Boolean
@@ -15,6 +34,11 @@ interface BiometricEngine : AutoCloseable {
         get() = -1
 
     suspend fun identify(bitmap: Bitmap): BiometricResult
+
+    suspend fun analyzeFrame(
+        frame: Bitmap,
+        budget: Int = FlashConfig.DEFAULT.maximumFacesPerFrame,
+    ): List<FaceResult> = emptyList()
 
     suspend fun enroll(bitmap: Bitmap): EnrollmentResult =
         EnrollmentResult.Unavailable("Enrollment is not supported")

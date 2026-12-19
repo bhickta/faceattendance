@@ -53,4 +53,8 @@
 The open-weight offline engine and secure roster distribution are implemented. Production release
 remains blocked until multi-frame enrollment and revocation operations are completed, supervisor
 exceptions are implemented, privacy/legal review is recorded, supported devices are fixed, and
-representative field testing meets documented recognition and presentation-attack targets.
+representative field testing meets documented recognition and presentation-attack targets. Flash and
+batch mode is additionally blocked by `docs/evaluation/flash-report.md` (currently FAIL / UNPROVEN;
+no real pilot or attack data collected), so it remains off by default. Calibration curves in
+`docs/evaluation/2026-report.md` are synthetic only; the real-device and real-user evaluation items
+stay unchecked until real consented data is collected.

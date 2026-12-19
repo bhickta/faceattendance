@@ -2,6 +2,8 @@ package com.bhickta.faceattendance.sync
 
 import com.bhickta.faceattendance.BuildConfig
 import com.bhickta.faceattendance.attendance.BiometricTimingStats
+import com.bhickta.faceattendance.attendance.FlashEvidence
+import com.bhickta.faceattendance.attendance.flashFieldMap
 import com.bhickta.faceattendance.device.DeviceConfiguration
 import com.bhickta.faceattendance.device.DeviceKeyManager
 import com.bhickta.faceattendance.storage.AttendanceEventEntity
@@ -31,6 +33,9 @@ data class ServerState(
     val recognitionThreshold: Double? = null,
     val recognitionMargin: Double? = null,
     val recognitionLivenessThreshold: Double? = null,
+    val flashModeEnabled: Boolean? = null,
+    val flashMode: String? = null,
+    val flashConfigJson: String? = null,
 )
 
 data class SubmissionResult(
@@ -225,6 +230,17 @@ class AttendanceApiClient(
         put("roster_version", event.rosterVersion)
         event.runnerUpScore?.let { put("runner_up_score", it) }
         event.margin?.let { put("margin", it) }
+        val flash = FlashEvidence(
+            captureMode = event.captureMode,
+            captureGroupId = event.captureGroupId,
+            groupSize = event.groupSize,
+            trackAgeMs = event.trackAgeMs,
+            framesUsed = event.framesUsed,
+            escalated = event.escalated,
+            directionSource = event.directionSource,
+            shadowDecision = event.shadowDecision,
+        )
+        flashFieldMap(flash).forEach { (key, value) -> put(key, value) }
     }
 
     private fun parseAcknowledgements(root: JSONObject): List<EventAcknowledgement> {
@@ -253,6 +269,9 @@ class AttendanceApiClient(
             recognitionThreshold = recognition?.optDoubleOrNull("threshold"),
             recognitionMargin = recognition?.optDoubleOrNull("margin"),
             recognitionLivenessThreshold = recognition?.optDoubleOrNull("liveness_threshold"),
+            flashModeEnabled = if (payload.has("flash_mode_enabled")) payload.optBoolean("flash_mode_enabled") else null,
+            flashMode = payload.optString("flash_mode").takeIf(String::isNotBlank),
+            flashConfigJson = payload.optJSONObject("flash_config")?.toString(),
         )
     }
 
