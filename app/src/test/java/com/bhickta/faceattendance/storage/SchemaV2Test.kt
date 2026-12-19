@@ -27,6 +27,6 @@ class SchemaV2Test {
         ).readText()
         assertTrue(source.contains("ALTER TABLE attendance_events ADD COLUMN runnerUpScore REAL"))
         assertTrue(source.contains("ALTER TABLE attendance_events ADD COLUMN margin REAL"))
-        assertTrue(source.contains("addMigrations(MIGRATION_1_2)"))
+        assertTrue(source.contains("addMigrations(MIGRATION_1_2, MIGRATION_2_3)"))
     }
 }
