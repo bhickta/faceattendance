@@ -56,8 +56,14 @@ Read-only, role-checked (`System Manager` or `HR Manager`), paginated (`page`, `
 | `my_attendance` | The signed-in employee's own summary (employee portal). |
 
 Parameters for `attendance_summary` / `attendance_events`:
-`from_date`, `to_date` (`YYYY-MM-DD`, default last 30 days), `branch`, `employee` (summary/events),
-`disposition` (events), `page`, `page_size`.
+`from_date`, `to_date` (`YYYY-MM-DD`, default last 30 days, maximum window 92 days), `branch`,
+`employee` (summary/events), `disposition` (events), `page`, `page_size`.
+
+`attendance_events` supports keyset pagination with the opaque `cursor` parameter: follow
+`next_cursor` while `has_more` is true, ordered by `(captured_at, name)`. Offset `page` still works
+up to 10,000 rows; beyond that the API asks for a cursor. `attendance_summary` returns `has_more`
+and a nullable `total` (`null` while more pages exist) and uses `limit + 1` instead of a full count.
+See `docs/openapi-insights-v1.yaml`.
 
 Example:
 

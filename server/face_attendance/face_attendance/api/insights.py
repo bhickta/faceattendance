@@ -5,11 +5,14 @@ and the employee portal. They are read-only except where a handler says
 otherwise, always paginated, and role-checked.
 """
 
+from datetime import datetime, timedelta
+
 import frappe
 from frappe import _
 from frappe.utils import add_days, cint, get_system_timezone, getdate, now_datetime
 
 from face_attendance import jobs as job_helpers
+from face_attendance import paging as paging_helpers
 
 DEFAULT_PAGE_SIZE = 100
 MAXIMUM_PAGE_SIZE = 1000
@@ -23,12 +26,26 @@ def _page(page, page_size):
     return size, (number - 1) * size
 
 
+MAXIMUM_WINDOW_DAYS = 92
+MAXIMUM_OFFSET_ROWS = 10000
+
+
 def _window(from_date, to_date):
     start = getdate(from_date) if from_date else add_days(getdate(), -30)
     end = getdate(to_date) if to_date else getdate()
-    if end < start:
-        frappe.throw(_("to_date must be on or after from_date"))
+    try:
+        paging_helpers.validate_window(start, end, MAXIMUM_WINDOW_DAYS)
+    except ValueError as error:
+        frappe.throw(_(str(error)))
     return start, add_days(end, 1)
+
+
+def _cursor_secret():
+    conf = frappe.conf
+    secret = conf.get("secret_key") if hasattr(conf, "get") else getattr(conf, "secret_key", None)
+    if not secret:
+        frappe.throw(_("Site secret is not configured for cursor signing"))
+    return secret
 
 
 def _managed_attendance():
@@ -203,49 +220,75 @@ def attendance_events(
     disposition=None,
     page=1,
     page_size=DEFAULT_PAGE_SIZE,
+    cursor=None,
 ):
-    """Paginated raw events for external synchronisation."""
+    """Paginated raw events for external synchronisation (keyset cursor preferred)."""
     frappe.only_for(MANAGED_ROLES)
     start, end = _window(from_date, to_date)
     size, offset = _page(page, page_size)
-    filters = {"captured_at": ["between", [start, end]]}
+    if not cursor and int(page or 1) * size > MAXIMUM_OFFSET_ROWS:
+        frappe.throw(
+            _(
+                "Offset pagination is limited to {0} rows; use the cursor parameter instead"
+            ).format(MAXIMUM_OFFSET_ROWS)
+        )
+    conditions = ["e.captured_at >= %(start)s", "e.captured_at < %(end)s"]
+    params = {"start": start, "end": end, "limit": size + 1}
     if branch:
-        filters["branch_id"] = branch
+        conditions.append("e.branch_id = %(branch)s")
+        params["branch"] = branch
     if disposition:
-        filters["disposition"] = disposition
-    rows = frappe.get_all(
-        "Face Attendance Event",
-        filters=filters,
-        fields=[
-            "name",
-            "event_id",
-            "employee",
-            "branch_id",
-            "gate_id",
-            "device",
-            "event_type",
-            "captured_at",
-            "captured_at_iso",
-            "received_at",
-            "disposition",
-            "disposition_reason",
-            "match_score",
-            "liveness_score",
-            "model_version",
-            "template_version",
-            "roster_version",
-            "employee_checkin",
-        ],
-        order_by="captured_at asc",
-        limit_start=offset,
-        limit_page_length=size,
+        conditions.append("e.disposition = %(disposition)s")
+        params["disposition"] = disposition
+    if cursor:
+        try:
+            payload = paging_helpers.decode_cursor(cursor, _cursor_secret())
+            cursor_time = payload["captured_at"]
+            cursor_name = payload["name"]
+        except (KeyError, TypeError, ValueError):
+            frappe.throw(_("Invalid or expired cursor"))
+        conditions.append(
+            """(e.captured_at > %(cursor_time)s
+                or (e.captured_at = %(cursor_time)s and e.name > %(cursor_name)s))"""
+        )
+        params["cursor_time"] = cursor_time
+        params["cursor_name"] = cursor_name
+        params["limit"] = size + 1
+        # Ignore offset when cursor is supplied.
+        offset = 0
+    where = " and ".join(conditions)
+    limit_clause = "limit %(limit)s" if cursor else "limit %(limit)s offset %(offset)s"
+    if not cursor:
+        params["offset"] = offset
+    rows = frappe.db.sql(
+        f"""select e.name, e.event_id, e.employee, e.branch_id, e.gate_id, e.device,
+                   e.event_type, e.captured_at, e.captured_at_iso, e.received_at,
+                   e.disposition, e.disposition_reason, e.match_score, e.liveness_score,
+                   e.model_version, e.template_version, e.roster_version, e.employee_checkin
+            from `tabFace Attendance Event` e
+            where {where}
+            order by e.captured_at asc, e.name asc
+            {limit_clause}""",
+        params,
+        as_dict=True,
     )
+    page_rows, has_more = paging_helpers.limit_plus_one(rows, size)
+    next_cursor = None
+    if has_more and page_rows:
+        last = page_rows[-1]
+        next_cursor = paging_helpers.encode_cursor(
+            {"captured_at": str(last["captured_at"]), "name": last["name"]},
+            _cursor_secret(),
+            expires_at=datetime.now() + timedelta(days=7),
+        )
     return {
         "from_date": str(start),
         "to_date": str(add_days(end, -1)),
         "page": int(page or 1),
         "page_size": size,
-        "rows": rows,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "rows": page_rows,
     }
 
 
@@ -270,7 +313,7 @@ def _attendance_summary(from_date, to_date, branch, employee, page, page_size):
 
     if managed:
         conditions = ["ec.time >= %(start)s", "ec.time < %(end)s"]
-        params = {"start": start, "end": end, "limit": size, "offset": offset}
+        params = {"start": start, "end": end, "limit": size + 1, "offset": offset}
         if employee:
             conditions.append("ec.employee = %(employee)s")
             params["employee"] = employee
@@ -297,66 +340,50 @@ def _attendance_summary(from_date, to_date, branch, employee, page, page_size):
             params,
             as_dict=True,
         )
-        total = frappe.db.sql(
-            f"""
-            select count(*) from (
-                select ec.employee, date(ec.time)
-                from `tabEmployee Checkin` ec
-                left join `tabAttendance Device` d on d.name = ec.device_id
-                where {where}
-                group by ec.employee, date(ec.time)
-            ) grouped
-            """,
-            {k: v for k, v in params.items() if k not in {"limit", "offset"}},
-        )[0][0]
     else:
-        conditions = ["captured_at >= %(start)s", "captured_at < %(end)s", "disposition = 'Accepted'"]
-        params = {"start": start, "end": end, "limit": size, "offset": offset}
+        conditions = [
+            "fe.captured_at >= %(start)s",
+            "fe.captured_at < %(end)s",
+            "fe.disposition = 'Accepted'",
+        ]
+        params = {"start": start, "end": end, "limit": size + 1, "offset": offset}
         if employee:
-            conditions.append("employee = %(employee)s")
+            conditions.append("fe.employee = %(employee)s")
             params["employee"] = employee
         if branch:
-            conditions.append("branch_id = %(branch)s")
+            conditions.append("fe.branch_id = %(branch)s")
             params["branch"] = branch
         where = " and ".join(conditions)
         data = frappe.db.sql(
             f"""
-            select employee,
-                   date(captured_at) as day,
-                   min(case when event_type = 'IN' then captured_at end) as first_in,
-                   max(case when event_type = 'OUT' then captured_at end) as last_out,
+            select fe.employee,
+                   e.employee_name,
+                   date(fe.captured_at) as day,
+                   min(case when fe.event_type = 'IN' then fe.captured_at end) as first_in,
+                   max(case when fe.event_type = 'OUT' then fe.captured_at end) as last_out,
                    count(*) as punches
-            from `tabFace Attendance Event`
+            from `tabFace Attendance Event` fe
+            inner join `tabEmployee` e on e.name = fe.employee
             where {where}
-            group by employee, date(captured_at)
-            order by day desc, employee asc
+            group by fe.employee, e.employee_name, date(fe.captured_at)
+            order by day desc, e.employee_name asc
             limit %(limit)s offset %(offset)s
             """,
             params,
             as_dict=True,
         )
-        total = frappe.db.sql(
-            f"""
-            select count(*) from (
-                select employee, date(captured_at)
-                from `tabFace Attendance Event`
-                where {where}
-                group by employee, date(captured_at)
-            ) grouped
-            """,
-            {k: v for k, v in params.items() if k not in {"limit", "offset"}},
-        )[0][0]
 
+    data, has_more = paging_helpers.limit_plus_one(data, size)
     for row in data:
         row["gross_hours"] = _gross_hours(row.get("first_in"), row.get("last_out"))
-        if not row.get("employee_name"):
-            row["employee_name"] = frappe.db.get_value("Employee", row["employee"], "employee_name")
+    total = None if has_more else offset + len(data)
     return {
         "source": "employee_checkin" if managed else "face_attendance_event",
         "from_date": str(start),
         "to_date": str(add_days(end, -1)),
         "page": int(page or 1),
         "page_size": size,
+        "has_more": has_more,
         "total": total,
         "rows": data,
     }
