@@ -35,6 +35,8 @@ import com.bhickta.faceattendance.storage.DuplicatePunchException
 import com.bhickta.faceattendance.storage.SyncState
 import com.bhickta.faceattendance.flash.FaceBox
 import com.bhickta.faceattendance.flash.FlashLaneController
+import com.bhickta.faceattendance.flash.FlashMode
+import com.bhickta.faceattendance.flash.FlashSwitch
 import com.bhickta.faceattendance.flash.FrameObservation
 import com.bhickta.faceattendance.flash.LaneRecordResult
 import com.bhickta.faceattendance.flash.LaneRecorder
@@ -289,9 +291,19 @@ class MainActivity : AppCompatActivity() {
         updateEngineStatus()
     }
 
+    private fun effectiveFlashMode(): FlashMode {
+        val configuration = DeviceConfigurationStore(this).get() ?: return FlashMode.OFF
+        val age = (SystemClock.elapsedRealtime() - configuration.elapsedAtServerTimeMillis)
+            .coerceAtLeast(0L)
+        return FlashSwitch.effectiveMode(configuration.flashMode, age)
+    }
+
     private fun configureFlashLane() {
         val configuration = DeviceConfigurationStore(this).get() ?: return
-        if (!shouldEnableLane(configuration.flashModeEnabled, configuration.flashMode)) {
+        val flashMode = effectiveFlashMode()
+        if (flashMode == FlashMode.OFF ||
+            !shouldEnableLane(true, flashMode.name)
+        ) {
             binding.laneContainer.visibility = View.GONE
             return
         }
@@ -318,7 +330,7 @@ class MainActivity : AppCompatActivity() {
                 DeviceConfigurationStore(this).get()?.let { ClockTrust.hasValidAuthorization(it) } == true
             },
             directionMode = configuration.directionMode,
-            killSwitch = { DeviceConfigurationStore(this).get()?.flashModeEnabled != true },
+            killSwitch = { effectiveFlashMode() == FlashMode.OFF },
             view = LaneView { state -> runOnUiThread { renderLane(state) } },
         )
         if (configuration.directionMode == "SELECT") {
