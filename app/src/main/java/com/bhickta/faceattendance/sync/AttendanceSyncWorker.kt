@@ -30,11 +30,28 @@ class AttendanceSyncWorker(
             val client = AttendanceApiClient(configuration, DeviceKeyManager())
             val rosterStore = BiometricRosterStore(applicationContext)
             syncRosterSafely(client, rosterStore)
-            val submission = if (events.isEmpty()) null else {
+            var lastServerState: ServerState? = null
+            var batches = 0
+            do {
+                val events = dao.pending(AttendanceApiClient.MAX_BATCH_SIZE)
+                if (events.isEmpty()) break
+                batches += 1
                 dao.recordAttempt(events.map { it.eventId }, System.currentTimeMillis())
-                client.submit(events)
-            }
-            val serverState = submission?.serverState ?: client.syncState()
+                val submission = client.submit(events)
+                lastServerState = submission.serverState
+                val now = System.currentTimeMillis()
+                submission.acknowledgements.forEach { acknowledgement ->
+                    val state = when (acknowledgement.status) {
+                        "accepted", "duplicate" -> SyncState.ACKNOWLEDGED
+                        "quarantined" -> SyncState.QUARANTINED
+                        "rejected" -> SyncState.REJECTED
+                        else -> return@forEach
+                    }
+                    dao.resolve(acknowledgement.eventId, state.name, now, acknowledgement.reason)
+                }
+            } while (batches < MAXIMUM_BATCHES_PER_RUN && dao.pendingCount() > 0)
+
+            val serverState = lastServerState ?: client.syncState()
             DeviceConfigurationStore(applicationContext).save(
                 configuration.copy(
                     branchId = serverState.branchId ?: configuration.branchId,
@@ -47,26 +64,27 @@ class AttendanceSyncWorker(
                 ),
             )
             val now = System.currentTimeMillis()
-            submission?.acknowledgements?.forEach { acknowledgement ->
-                val state = when (acknowledgement.status) {
-                    "accepted", "duplicate" -> SyncState.ACKNOWLEDGED
-                    "quarantined" -> SyncState.QUARANTINED
-                    "rejected" -> SyncState.REJECTED
-                    else -> return@forEach
-                }
-                dao.resolve(acknowledgement.eventId, state.name, now, acknowledgement.reason)
-            }
             dao.deleteAcknowledgedBefore(now - TimeUnit.DAYS.toMillis(30))
             if (dao.pendingCount() > 0) Result.retry() else Result.success()
         } catch (error: ApiException) {
             if (error.statusCode in 400..499 && error.statusCode != 408 && error.statusCode != 429) {
                 Result.failure()
             } else {
-                Result.retry()
+                val retryAfter = error.retryAfterSeconds
+                if ((error.statusCode == 429 || error.statusCode == 503) && retryAfter != null) {
+                    SyncScheduler.scheduleRetry(applicationContext, retryAfter)
+                    Result.success()
+                } else {
+                    Result.retry()
+                }
             }
         } catch (_: Exception) {
             Result.retry()
         }
+    }
+
+    companion object {
+        const val MAXIMUM_BATCHES_PER_RUN = 5
     }
 
     private fun syncRosterSafely(client: AttendanceApiClient, store: BiometricRosterStore) {

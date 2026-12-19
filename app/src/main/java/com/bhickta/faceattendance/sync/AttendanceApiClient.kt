@@ -189,7 +189,11 @@ class AttendanceApiClient(
             connection.outputStream.use { it.write(body) }
 
             if (connection.responseCode !in 200..299) {
-                throw ApiException(connection.responseCode, connection.errorStream?.bufferedReader()?.readText())
+                throw ApiException(
+                    connection.responseCode,
+                    connection.errorStream?.bufferedReader()?.readText(),
+                    parseRetryAfter(connection.getHeaderField("Retry-After")),
+                )
             }
             JSONObject(connection.inputStream.bufferedReader().readText())
         } finally {
@@ -247,8 +251,33 @@ class AttendanceApiClient(
         const val MAX_BATCH_SIZE = 100
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 30_000
+
+        /** Parse Retry-After as delta-seconds; HTTP dates are converted to a positive delay. */
+        fun parseRetryAfter(
+            value: String?,
+            nowEpochSeconds: Long = System.currentTimeMillis() / 1000,
+        ): Long? {
+            val trimmed = value?.trim().orEmpty()
+            if (trimmed.isEmpty()) return null
+            trimmed.toLongOrNull()?.let { seconds ->
+                return if (seconds > 0) minOf(seconds, MAXIMUM_RETRY_AFTER_SECONDS) else null
+            }
+            return runCatching {
+                val date = java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME.parse(trimmed)
+                val epoch = java.time.ZonedDateTime.from(date).toEpochSecond()
+                val delay = epoch - nowEpochSeconds
+                if (delay > 0) minOf(delay, MAXIMUM_RETRY_AFTER_SECONDS) else null
+            }.getOrNull()
+        }
+
+        private const val MAXIMUM_RETRY_AFTER_SECONDS = 24L * 60 * 60
     }
 }
 
-class ApiException(val statusCode: Int, responseBody: String?) :
-    RuntimeException("Attendance API returned HTTP $statusCode: ${responseBody.orEmpty().take(300)}")
+class ApiException(
+    val statusCode: Int,
+    responseBody: String?,
+    val retryAfterSeconds: Long? = null,
+) : RuntimeException(
+    "Attendance API returned HTTP $statusCode: ${responseBody.orEmpty().take(300)}",
+)
