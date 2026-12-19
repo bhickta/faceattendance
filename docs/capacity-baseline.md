@@ -8,13 +8,37 @@ owner can run the baseline on a disposable site.
 
 ## Indexes found
 
-Pending ticket `baseline-load-harness-and-indexes` S2 (needs database access). No indexes were added
-speculatively; `patches/v0_2/add_scale_indexes.py` keeps `MEASURED_INDEXES = []` until EXPLAIN
-output is recorded here.
+Index definitions verified from the repository (no database access to a disposable Frappe/HRMS site;
+the only available database is a shared non-disposable project instance and was not touched):
+
+- No DocType JSON declares `search_index` (`grep -rn search_index server/face_attendance` returns
+  nothing).
+- `setup/install.py::_add_indexes` adds only three unique constraints:
+  `unique_device_sequence` (`Face Attendance Event`: device, device_sequence),
+  `unique_event_destination` (`Attendance Delivery`: event, destination),
+  `unique_employee_biometric_model` (`Biometric Template`: employee, model_version).
+- Frappe-generated indexes on Link fields / `creation` and HRMS `tabEmployee Checkin` indexes are
+  not verified in this environment. To resolve them on a disposable test site, run and paste here:
+
+```sql
+SHOW INDEX FROM `tabFace Attendance Event`;
+SHOW INDEX FROM `tabAttendance Delivery`;
+SHOW INDEX FROM `tabBiometric Template`;
+SHOW INDEX FROM `tabAllowed Branch`;
+SHOW INDEX FROM `tabEmployee Checkin`;
+SHOW INDEX FROM `tabEmployee`;
+SHOW INDEX FROM `tabAttendance Device`;
+```
+
+No indexes were added speculatively; `patches/v0_2/add_scale_indexes.py` keeps
+`MEASURED_INDEXES = []` until EXPLAIN output is recorded here.
 
 ## Extrapolation to 2,000 sites / 50,000 employees
 
-Not measured. Existing ticket numbers remain estimates and are labelled as such.
+Not measured on a live site (no disposable Frappe site). `tools/loadtest/drive.py` implements signed
+`state`, `roster`, `ingest` and `mixed` scenarios with jitter/burst and p50/p95/p99 output; a wrong
+signing key exits non-zero with 401/403 counts. Existing ticket numbers remain estimates and are
+labelled as such.
 
 ## Roster sync
 
